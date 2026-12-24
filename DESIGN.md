@@ -35,8 +35,17 @@ the unconfirmed writes, oldest first, may survive.
 - Events run in `(time, sequence number)` order.
 - The random fault schedule is written out as an explicit script before the run starts, so a fuzz
   failure can be saved, replayed and shrunk like any other run.
+- Faults are numbered by their place in the script, below all other events. A fault injected by a
+  click therefore gets the same place in the order when the saved script is replayed.
 - The trace hash is 64-bit FNV-1a over each event and the resulting role and term. It detects
   divergence; it is not cryptographic.
-- `tests/golden_hashes.txt` pins 40 hashes, which must match on every platform.
+- `tests/golden_hashes.txt` pins 40 hashes, which must match on every platform and in
+  WebAssembly. `tools/build_web.py` refuses to build the site if they do not.
 - C++ leaves the evaluation order of function arguments open, so never draw two random numbers in
   one call.
+
+## Browser demo
+- The simulator runs in a Web Worker behind a few C functions that return JSON. The page asks for one
+  step at a time, so a slow machine drops frames instead of building up a queue.
+- It starts at 1/20 speed: elections take a fraction of a second, too fast to follow otherwise.
+- Machines are numbered from 1 on the page and from 0 in traces.

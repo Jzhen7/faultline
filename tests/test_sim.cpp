@@ -28,6 +28,30 @@ void a_copied_simulation_continues_identically() {
     CHECK(a.result().hash == b.result().hash);
 }
 
+// A visitor's clicks must replay exactly, however the run was sliced into frames.
+void injected_faults_replay_identically() {
+    for (uint64_t seed = 0; seed < 50; ++seed) {
+        RunSpec quiet = random_run(seed, 5, 5'000'000);
+        quiet.script.clear();
+        Simulation live(quiet);
+        Rng clicks(seed);
+        while (live.now() < 4'900'000) {
+            live.advance_to(live.now() + clicks.range(1, 200'000));
+            const auto node = static_cast<NodeId>(clicks.range(0, 4));
+            const bool crash = clicks.chance(500'000);
+            if (live.now() < 4'900'000) {
+                CHECK(live.inject(crash ? FaultKind::Crash : FaultKind::Restart, node));
+            }
+        }
+        CHECK(!live.inject(FaultKind::Crash, 5));
+        while (live.step()) {
+        }
+        const RunResult replayed = run(live.spec());
+        CHECK(!live.spec().script.empty());
+        CHECK(!replayed.violation && replayed.hash == live.result().hash);
+    }
+}
+
 void run_files_round_trip() {
     for (uint64_t seed = 0; seed < 50; ++seed) {
         const RunSpec spec = random_run(seed, 5, 5'000'000);
@@ -69,6 +93,7 @@ void crashing_the_leader_elects_another() {
 int main() {
     same_seed_same_hash();
     a_copied_simulation_continues_identically();
+    injected_faults_replay_identically();
     run_files_round_trip();
     bad_run_files_are_rejected();
     crashing_the_leader_elects_another();

@@ -42,9 +42,10 @@ def last_line(text: str) -> str:
     return text.strip().splitlines()[-1] if text.strip() else "ok"
 
 
-def build(directory: str, jobs: int, *options: str) -> str:
-    call("cmake", "-S", ".", "-B", directory, "-G", "Ninja", "-DCMAKE_CXX_COMPILER=clang++",
-         *options)
+def build(directory: str, jobs: int, options: list[str] | None = None,
+          compiler: str | None = "clang++") -> str:
+    chosen = [f"-DCMAKE_CXX_COMPILER={compiler}"] if compiler else []
+    call("cmake", "-S", ".", "-B", directory, "-G", "Ninja", *chosen, *(options or []))
     call("cmake", "--build", directory, "-j", jobs)
     return "built"
 
@@ -85,7 +86,9 @@ def main() -> int:
     sim = ROOT / "build" / f"faultline-sim{EXE}"
     checked = ROOT / "build-sanitize" / f"faultline-sim{EXE}"
     fuzz = ["--start", args.start, "--jobs", half]
-    cpp = [p for p in sources if p.suffix == ".cpp" and p.parts[0] == "src"]
+    # src/wasm needs the Emscripten headers, so build_web.py checks it instead.
+    cpp = [p for p in sources
+           if p.suffix == ".cpp" and p.parts[0] == "src" and p.parts[1] != "wasm"]
 
     # Steps within a stage do not depend on each other, so they run at the same time.
     stages = [
@@ -93,7 +96,7 @@ def main() -> int:
             "format": lambda: last_line(call("clang-format", "--dry-run", "-Werror", *sources)),
             "determinism": lambda: last_line(call(sys.executable, "tools/check_determinism.py")),
             "build": lambda: build("build", half),
-            "build (sanitizers)": lambda: build("build-sanitize", half, "-DFAULTLINE_SANITIZE=ON"),
+            "build (sanitizers)": lambda: build("build-sanitize", half, ["-DFAULTLINE_SANITIZE=ON"]),
         },
         {
             **{f"clang-tidy {p.name}": lambda p=p: tidy(p) for p in cpp},

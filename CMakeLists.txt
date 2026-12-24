@@ -25,6 +25,16 @@ set(CORE src/raft/rng.cpp src/raft/raft.cpp src/node/node.cpp src/checker/invari
 add_library(faultline_core STATIC ${CORE})
 target_include_directories(faultline_core PUBLIC src)
 
+if(EMSCRIPTEN)
+  add_executable(faultline_wasm src/wasm/api.cpp)
+  target_link_libraries(faultline_wasm PRIVATE faultline_core)
+  set_target_properties(faultline_wasm PROPERTIES OUTPUT_NAME faultline SUFFIX .mjs)
+  target_link_options(faultline_wasm PRIVATE --no-entry -sMODULARIZE -sEXPORT_ES6
+    -sENVIRONMENT=web,worker,node -sALLOW_MEMORY_GROWTH -sFILESYSTEM=0
+    -sEXPORTED_RUNTIME_METHODS=ccall)
+  return()
+endif()
+
 add_executable(faultline-sim src/sim/main.cpp)
 target_link_libraries(faultline-sim PRIVATE faultline_core Threads::Threads)
 

@@ -57,14 +57,8 @@ Simulation::Simulation(RunSpec spec, bool keep_trace)
         m.clock_rate =
             clock_rng.range(kMillion - spec_.config.drift_ppm, kMillion + spec_.config.drift_ppm);
     }
-    for (const Fault& f : spec_.script) {
-        Event e;
-        e.kind = EventKind::FaultInjected;
-        e.node = f.node;
-        e.fault = f.kind;
-        schedule(f.at, e);
-    }
-    schedule(spec_.config.duration, Event{});
+    for (size_t i = 0; i < spec_.script.size(); ++i) schedule_fault(i);
+    queue_.emplace(std::pair{spec_.config.duration, kHealSeq}, Event{});
     for (NodeId id = 0; id < spec_.config.nodes; ++id) start(id);
 }
 
@@ -169,6 +163,7 @@ void Simulation::transmit(NodeId from, const Envelope& envelope) {
     e.node = envelope.to;
     e.from = from;
     e.msg = envelope.msg;
+    e.sent = now_;
     for (int i = 0; i < copies; ++i) {
         // Independent delays are what reorder messages.
         const SimTime delay =
@@ -228,17 +223,58 @@ bool Simulation::settled() const {
     for (const Machine& m : machines_) {
         if (!m.node) return false;
         const Raft& raft = m.node->raft();
-        if (!raft.leader() || leader.value_or(*raft.leader()) != *raft.leader()) return false;
+        const std::optional<NodeId> follows = raft.leader();
+        if (!follows || leader.value_or(*follows) != *follows) return false;
         if (term.value_or(raft.term()) != raft.term()) return false;
-        leader = raft.leader();
+        leader = follows;
         term = raft.term();
-        leader_agrees |= raft.role() == Role::Leader && raft.id() == *raft.leader();
+        leader_agrees |= raft.role() == Role::Leader && raft.id() == *follows;
     }
     return leader_agrees;
 }
 
 void Simulation::schedule(uint64_t at, const Event& event) {
     queue_.emplace(std::pair{at, next_seq_++}, event);
+}
+
+void Simulation::schedule_fault(size_t index) {
+    const Fault& f = spec_.script[index];
+    Event e;
+    e.kind = EventKind::FaultInjected;
+    e.node = f.node;
+    e.fault = f.kind;
+    queue_.emplace(std::pair{f.at, uint64_t{index}}, e);
+}
+
+void Simulation::advance_to(uint64_t time) {
+    while (!done_ && queue_.begin()->first.first <= time) step();
+    if (!done_) now_ = std::max(now_, time);
+}
+
+bool Simulation::inject(FaultKind kind, NodeId node) {
+    if (done_ || healed_) return false;
+    spec_.script.push_back({now_ + 1, kind, node});
+    if (!validate(spec_).empty()) {
+        spec_.script.pop_back();
+        return false;
+    }
+    schedule_fault(spec_.script.size() - 1);
+    return true;
+}
+
+std::vector<Simulation::InFlight> Simulation::in_flight() const {
+    std::vector<InFlight> found;
+    for (const auto& [key, e] : queue_) {
+        if (e.kind == EventKind::Deliver) {
+            found.push_back({e.from, e.node, e.msg, e.sent, key.first});
+        }
+    }
+    return found;
+}
+
+const Raft* Simulation::raft(NodeId id) const {
+    const std::optional<Node>& node = machines_.at(id).node;
+    return node ? &node->raft() : nullptr;
 }
 
 void Simulation::fail(Violation violation) {
@@ -303,6 +339,14 @@ RunResult run(const RunSpec& spec, bool keep_trace) {
     while (sim.step()) {
     }
     return sim.result();
+}
+
+std::string hash_line(uint64_t seed) {
+    const uint32_t nodes = seed % 2 == 0 ? 3 : 5;
+    const uint64_t hash = run(random_run(seed, nodes, 10'000'000)).hash;
+    std::string hex;
+    for (int shift = 60; shift >= 0; shift -= 4) hex += "0123456789abcdef"[(hash >> shift) & 15];
+    return std::to_string(seed) + " " + std::to_string(nodes) + " " + hex;
 }
 
 }  // namespace faultline

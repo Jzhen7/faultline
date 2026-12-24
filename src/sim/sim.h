@@ -39,6 +39,25 @@ class Simulation {
     bool step();
     const RunResult& result() const { return result_; }
 
+    // For the browser: run everything up to and including `time`, then stop there.
+    void advance_to(uint64_t time);
+    // Injects a fault one microsecond from now and adds it to the script, so that replaying
+    // spec() gives exactly the same run. Returns false if the run is over or the fault is bad.
+    bool inject(FaultKind kind, NodeId node);
+
+    struct InFlight {
+        NodeId from = 0;
+        NodeId to = 0;
+        Message msg;
+        uint64_t sent = 0;
+        uint64_t arrives = 0;
+    };
+    std::vector<InFlight> in_flight() const;
+    const RunSpec& spec() const { return spec_; }
+    uint64_t now() const { return now_; }
+    // Null while the node is down.
+    const Raft* raft(NodeId id) const;
+
   private:
     enum class EventKind : uint8_t { Deliver, Timer, DiskDone, FaultInjected, Heal };
     struct Event {
@@ -46,6 +65,7 @@ class Simulation {
         NodeId node = 0;
         NodeId from = 0;    // Deliver
         Message msg;        // Deliver
+        uint64_t sent = 0;  // Deliver. For display only.
         uint64_t tag = 0;   // Timer: timer number. DiskDone: operation number.
         uint32_t life = 0;  // Timer and DiskDone: ignored if the node restarted since.
         FaultKind fault = FaultKind::Crash;
@@ -63,6 +83,7 @@ class Simulation {
     };
 
     void schedule(uint64_t at, const Event& event);
+    void schedule_fault(size_t index);
     void dispatch(const Event& event);
     void drive(NodeId id, const Input& input);
     void transmit(NodeId from, const Envelope& envelope);
@@ -78,7 +99,10 @@ class Simulation {
     RunSpec spec_;
     bool keep_trace_;
     uint64_t now_ = 0;
-    uint64_t next_seq_ = 0;
+    // Faults are numbered by their place in the script, below every other event. A fault injected
+    // by hand therefore sorts and hashes exactly as it does when the script is replayed.
+    static constexpr uint64_t kHealSeq = 0xffff'ffff;
+    uint64_t next_seq_ = kHealSeq + 1;
     // Ordered by (time, sequence number), so ties always break the same way.
     std::map<std::pair<uint64_t, uint64_t>, Event> queue_;
     std::vector<Machine> machines_;
@@ -92,5 +116,8 @@ class Simulation {
 };
 
 RunResult run(const RunSpec& spec, bool keep_trace = false);
+
+// "seed nodes hash" for one standard run, used to compare platforms.
+std::string hash_line(uint64_t seed);
 
 }  // namespace faultline

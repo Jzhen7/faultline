@@ -181,9 +181,7 @@ int shrink_file(const std::string& path) {
 int hashes(const Options& options) {
     const uint64_t runs = get(options, "runs", 40);
     for (uint64_t seed = 0; seed < runs; ++seed) {
-        const uint32_t nodes = seed % 2 == 0 ? 3 : 5;
-        const RunResult r = run(random_run(seed, nodes, 10'000'000));
-        std::printf("%llu %u %016llx\n", ull(seed), nodes, ull(r.hash));
+        std::puts(hash_line(seed).c_str());
     }
     return 0;
 }

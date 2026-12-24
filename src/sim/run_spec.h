@@ -6,7 +6,7 @@
 // Everything that determines a run: code version, config, seed and fault script.
 namespace faultline {
 
-inline constexpr const char* kVersion = "m1";
+inline constexpr const char* kVersion = "m2";
 
 struct SimConfig {
     uint32_t nodes = 3;

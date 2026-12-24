@@ -1,0 +1,235 @@
+:root {
+  --panel: #a9c2b2;
+  --panel-edge: #7d998a;
+  --module: #bcd0c2;
+  --ink: #12211f;
+  --cream: #efe8d2;
+  --amber: #ffb52e;
+  --red: #a82a1c;
+  font: 400 1rem/1.5 Barlow, sans-serif;
+  color: var(--ink);
+  background: var(--panel);
+}
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+main {
+  max-width: 74rem;
+  margin: 0 auto;
+  padding: clamp(1rem, 3vw, 2rem);
+  display: grid;
+  gap: 1.25rem 1.75rem;
+  grid-template: "head head" auto "scope console" auto "foot foot" auto / minmax(0, 1.5fr) minmax(19rem, 1fr);
+}
+header {
+  grid-area: head;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+}
+h1 {
+  font: 600 2.25rem/1 "Barlow Condensed", sans-serif;
+  background: var(--ink);
+  color: var(--cream);
+  padding: 0.35rem 0.8rem 0.5rem;
+  border-radius: 3px;
+}
+header p {
+  flex: 1 1 20rem;
+  max-width: 38rem;
+  font-size: 1.125rem;
+}
+.scope {
+  grid-area: scope;
+  background: var(--ink);
+  border: 6px solid var(--panel-edge);
+  border-radius: 14px;
+  overflow: hidden;
+}
+canvas {
+  display: block;
+  width: 100%;
+  height: min(62vh, 36rem);
+  min-height: 20rem;
+  touch-action: manipulation;
+}
+.status {
+  color: var(--cream);
+  border-top: 1px solid #35504a;
+  padding: 0.9rem 1.25rem;
+  font-size: 1.125rem;
+  min-height: 5.2rem; /* Two lines, so the page does not jump. */
+}
+.alarm {
+  background: var(--red);
+  color: #fff;
+  padding: 0.75rem 1.25rem;
+  font-weight: 500;
+}
+.console {
+  grid-area: console;
+  display: grid;
+  gap: 1.25rem;
+  align-content: start;
+}
+ul {
+  list-style: none;
+  padding: 0;
+  border: 1px solid var(--panel-edge);
+  border-radius: 6px;
+  background: var(--module);
+}
+li {
+  display: grid;
+  grid-template-columns: 1.1rem 5.5rem 1fr auto;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+}
+li + li {
+  border-top: 1px solid var(--panel-edge);
+}
+.lamp {
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 50%;
+  border: 2px solid var(--ink);
+  background: var(--cream);
+}
+[data-role="leader"] .lamp {
+  background: var(--amber);
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+[data-role="candidate"] .lamp {
+  background: linear-gradient(90deg, var(--amber) 50%, var(--cream) 50%);
+}
+[data-role="down"] .lamp {
+  background: var(--ink);
+}
+.name {
+  font: 600 1.2rem/1.2 "Barlow Condensed", sans-serif;
+}
+[data-role="leader"] .role {
+  font-weight: 500;
+}
+button {
+  font: 500 1rem/1.2 Barlow, sans-serif;
+  color: var(--cream);
+  background: var(--ink);
+  border: 0;
+  border-bottom: 3px solid #000;
+  border-radius: 5px;
+  min-height: 2.75rem;
+  min-width: 5rem;
+  padding: 0.5rem 1rem;
+  cursor: pointer;
+}
+button:hover:not(:disabled) {
+  background: #25403b;
+}
+button:active:not(:disabled) {
+  border-bottom-width: 1px;
+  translate: 0 2px;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.6rem;
+}
+.big {
+  grid-column: 1 / -1;
+  min-height: 3.5rem;
+  font-size: 1.2rem;
+  color: #fff;
+  background: var(--red);
+  border-bottom-color: #6d170d;
+}
+.big:hover:not(:disabled) {
+  background: #8f2114;
+}
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
+fieldset {
+  border: 0;
+  padding: 0;
+  display: flex;
+}
+legend {
+  font-weight: 500;
+  padding: 0 0 0.35rem;
+}
+fieldset label {
+  flex: 1 1 auto;
+  position: relative;
+}
+fieldset input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+fieldset span {
+  display: grid;
+  place-items: center;
+  min-height: 2.75rem;
+  padding: 0 0.6rem;
+  border: 1px solid var(--panel-edge);
+  background: var(--module);
+}
+input:checked + span {
+  background: var(--ink);
+  color: var(--cream);
+  text-decoration: underline;
+  text-underline-offset: 0.3em;
+}
+input:focus-visible + span {
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
+.key {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.key dd + dt {
+  margin-left: 1rem;
+}
+.dot,
+.diamond {
+  width: 0.8rem;
+  height: 0.8rem;
+  border: 2px solid var(--ink);
+  background: var(--cream);
+}
+.dot {
+  border-radius: 50%;
+}
+.diamond {
+  background: var(--amber);
+  rotate: 45deg;
+}
+footer {
+  grid-area: foot;
+}
+a {
+  color: inherit;
+}
+@media (max-width: 54rem) {
+  main {
+    grid-template: "head" "scope" "console" "foot" / minmax(0, 1fr);
+  }
+  canvas {
+    height: min(100vw, 26rem);
+  }
+}
