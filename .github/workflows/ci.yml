@@ -1,0 +1,32 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang ninja-build
+      - run: python3 -m venv /tmp/py && /tmp/py/bin/pip install clang-format==23.1.8
+      # clang-tidy must come from the same release as the compiler whose headers it reads.
+      - run: sudo apt-get install -y clang-tidy
+      - name: All checks
+        run: |
+          export PATH="/tmp/py/bin:$PATH"
+          python3 tools/check.py --runs 10000
+      - name: Nightly long fuzz
+        if: github.event_name == 'schedule'
+        run: |
+          build/faultline-sim fuzz --runs 5000000 --jobs 4 --start "$(date +%Y%m%d)0000000"
+          build/faultline-sim fuzz --runs 5000000 --jobs 4 --nodes 5 --start "$(date +%Y%m%d)0000000"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failures
+          path: failures
+          if-no-files-found: ignore

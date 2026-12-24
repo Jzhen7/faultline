@@ -1,0 +1,2 @@
+Checks: '-*,bugprone-*,clang-analyzer-*,performance-*,-bugprone-signed-bitwise,-bugprone-easily-swappable-parameters,-bugprone-exception-escape'
+WarningsAsErrors: '*'

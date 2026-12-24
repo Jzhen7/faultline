@@ -1,0 +1,6 @@
+/.tools
+/build*
+/failures
+node_modules
+dist
+__pycache__
