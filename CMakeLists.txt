@@ -20,7 +20,8 @@ endif()
 find_package(Threads REQUIRED)
 enable_testing()
 
-set(CORE src/raft/rng.cpp src/raft/raft.cpp src/node/node.cpp src/checker/invariants.cpp
+set(CORE src/raft/rng.cpp src/raft/raft.cpp src/kv/kv.cpp src/node/node.cpp
+         src/checker/invariants.cpp src/checker/linearizability.cpp
          src/sim/run_spec.cpp src/sim/sim.cpp src/sim/shrink.cpp)
 add_library(faultline_core STATIC ${CORE})
 target_include_directories(faultline_core PUBLIC src)
@@ -38,18 +39,24 @@ endif()
 add_executable(faultline-sim src/sim/main.cpp)
 target_link_libraries(faultline-sim PRIVATE faultline_core Threads::Threads)
 
-foreach(t raft node checker sim)
+foreach(t raft kv node checker sim)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE faultline_core)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
 
 # Deliberate bugs. Each is compiled into its own copy of the core, never into the real one.
-foreach(bug ACK_BEFORE_SYNC FORGET_VOTE)
+# The number is a seed at or just before the first one that catches the bug.
+foreach(pair ACK_BEFORE_SYNC:6 FORGET_VOTE:2872 COMMIT_OLD_TERM:453 STALE_READ:4741 NO_DEDUP:0)
+  string(REPLACE ":" ";" pair ${pair})
+  list(GET pair 0 bug)
+  list(GET pair 1 seed)
   add_library(core_${bug} STATIC ${CORE})
   target_include_directories(core_${bug} PUBLIC src)
   target_compile_definitions(core_${bug} PUBLIC FAULTLINE_BUG_${bug})
+  add_executable(faultline-sim-${bug} EXCLUDE_FROM_ALL src/sim/main.cpp)
+  target_link_libraries(faultline-sim-${bug} PRIVATE core_${bug} Threads::Threads)
   add_executable(test_bug_${bug} tests/test_bug.cpp)
   target_link_libraries(test_bug_${bug} PRIVATE core_${bug})
-  add_test(NAME catches_${bug} COMMAND test_bug_${bug})
+  add_test(NAME catches_${bug} COMMAND test_bug_${bug} ${seed})
 endforeach()

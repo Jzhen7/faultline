@@ -21,7 +21,7 @@ RunSpec shrink(RunSpec best, ViolationKind kind) {
 
         // Safety failures: stop right after the failure.
         const RunResult result = run(best);
-        if (kind != ViolationKind::NoLeader && result.failed_at + 1 < best.config.duration) {
+        if (kind != ViolationKind::NoProgress && result.failed_at + 1 < best.config.duration) {
             RunSpec c = best;
             c.config.duration = result.failed_at + 1;
             std::erase_if(c.script, [&](const Fault& f) { return f.at > c.config.duration; });
@@ -41,6 +41,13 @@ RunSpec shrink(RunSpec best, ViolationKind kind) {
                     at += chunk;
                 }
             }
+        }
+
+        while (best.config.clients > 1) {
+            RunSpec c = best;
+            --c.config.clients;
+            if (!keep_if_failing(c)) break;
+            improved = true;
         }
 
         for (auto field :

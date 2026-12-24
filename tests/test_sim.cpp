@@ -40,10 +40,10 @@ void injected_faults_replay_identically() {
             const auto node = static_cast<NodeId>(clicks.range(0, 4));
             const bool crash = clicks.chance(500'000);
             if (live.now() < 4'900'000) {
-                CHECK(live.inject(crash ? FaultKind::Crash : FaultKind::Restart, node));
+                CHECK(live.inject({0, crash ? FaultKind::Crash : FaultKind::Restart, node}));
             }
         }
-        CHECK(!live.inject(FaultKind::Crash, 5));
+        CHECK(!live.inject({0, FaultKind::Crash, 5}));
         while (live.step()) {
         }
         const RunResult replayed = run(live.spec());
@@ -67,6 +67,8 @@ void bad_run_files_are_rejected() {
           "faultline-run m1\nseed 1\nnodes 4294967299\n", "faultline-run m1\nseed 1\nsurprise 1\n",
           "faultline-run m1\nseed 1\nfault 5 crash 9\n",
           "faultline-run m1\nseed 1\nfault 5 explode 1\n",
+          "faultline-run m1\nseed 1\nfault 5 cut 1\n",
+          "faultline-run m1\nseed 1\nfault 5 cut 1 1\n",
           "faultline-run m1\nseed 1\nfault 99999999999 crash 1\n",
           "faultline-run m1\nseed 1\nduration 18446744073709551616\n"}) {
         CHECK(!parse_run(text).error.empty());

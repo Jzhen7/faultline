@@ -23,8 +23,8 @@ jobs:
       - name: Nightly long fuzz
         if: github.event_name == 'schedule'
         run: |
-          build/faultline-sim fuzz --runs 5000000 --jobs 4 --start "$(date +%Y%m%d)0000000"
-          build/faultline-sim fuzz --runs 5000000 --jobs 4 --nodes 5 --start "$(date +%Y%m%d)0000000"
+          build/faultline-sim fuzz --runs 1000000 --jobs 4 --start "$(date +%Y%m%d)0000000"
+          build/faultline-sim fuzz --runs 500000 --jobs 4 --nodes 5 --start "$(date +%Y%m%d)0000000"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

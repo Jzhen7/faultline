@@ -1,0 +1,23 @@
+faultline-run m3
+seed 1736
+nodes 3
+duration 10000000
+latency_min 1000
+latency_max 20000
+loss_ppm 0
+duplicate_ppm 238292
+drift_ppm 0
+disk_min 100
+disk_max 35314
+heartbeat 50000
+election_min 150000
+election_max 300000
+max_batch 3
+clients 2
+keys 2
+think_max 77719
+retry_after 300000
+give_up_after 1500000
+liveness_limit 5000000
+fault 8942679 crash 2
+fault 8946226 restart 2

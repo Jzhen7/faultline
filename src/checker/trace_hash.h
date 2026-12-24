@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace faultline {
 
@@ -10,6 +11,10 @@ class TraceHash {
     void add(uint8_t v) { value_ = (value_ ^ v) * 0x100000001b3U; }
     void add(uint32_t v) { add_bytes(v, 4); }
     void add(uint64_t v) { add_bytes(v, 8); }
+    void add(const std::string& s) {
+        add(uint64_t{s.size()});
+        for (char c : s) add(static_cast<uint8_t>(c));
+    }
     template <class T>
     void add(T) = delete;
     uint64_t value() const { return value_; }

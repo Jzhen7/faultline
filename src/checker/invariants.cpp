@@ -1,6 +1,9 @@
 #include "checker/invariants.h"
 
 #include <algorithm>
+#include <utility>
+
+#include "checker/trace_hash.h"
 
 namespace faultline {
 
@@ -10,33 +13,100 @@ const char* name(ViolationKind kind) {
             return "two-leaders";
         case ViolationKind::TermWentBackwards:
             return "term-went-backwards";
-        case ViolationKind::NoLeader:
-            return "no-leader";
+        case ViolationKind::CommitWentBackwards:
+            return "commit-went-backwards";
+        case ViolationKind::LogMismatch:
+            return "log-mismatch";
+        case ViolationKind::CommittedChanged:
+            return "committed-changed";
+        case ViolationKind::LeaderIncomplete:
+            return "leader-incomplete";
+        case ViolationKind::NotLinearizable:
+            return "not-linearizable";
+        case ViolationKind::NoProgress:
+            return "no-progress";
     }
     return "unknown";
 }
 
-std::optional<Violation> Invariants::observe(NodeId node, Role role, Term term) {
-    Term& min = min_term_[node];
-    if (term < min) {
-        return Violation{ViolationKind::TermWentBackwards,
-                         "node " + std::to_string(node) + " went from term " + std::to_string(min) +
-                             " to " + std::to_string(term)};
+static std::string text(uint64_t v) { return std::to_string(v); }
+
+std::optional<Violation> Invariants::log_changed(NodeId node, Index first,
+                                                 const std::vector<Entry>& entries) {
+    std::vector<uint64_t>& prefix = nodes_[node].prefix;
+    prefix.resize(static_cast<size_t>(first - 1));
+    for (const Entry& e : entries) {
+        TraceHash hash;
+        hash.add(prefix.empty() ? uint64_t{0} : prefix.back());
+        hash.add(e.term);
+        hash.add(e.command);
+        prefix.push_back(hash.value());
+        const Index index = prefix.size();
+        const auto [it, added] = prefix_of_.try_emplace({index, e.term}, hash.value());
+        if (!added && it->second != hash.value()) {
+            return Violation{ViolationKind::LogMismatch,
+                             "node " + text(node) + " has a different history up to entry " +
+                                 text(index) + " of term " + text(e.term)};
+        }
     }
-    min = term;
-    if (role != Role::Leader) return std::nullopt;
-    const NodeId first = leaders_.try_emplace(term, node).first->second;
-    if (first == node) return std::nullopt;
-    return Violation{ViolationKind::TwoLeaders, "nodes " + std::to_string(first) + " and " +
-                                                    std::to_string(node) + " both led term " +
-                                                    std::to_string(term)};
+    return std::nullopt;
+}
+
+std::optional<Violation> Invariants::observe(const Raft& raft) {
+    NodeView& node = nodes_[raft.id()];
+    const std::string who = "node " + text(raft.id());
+    const Term term = raft.term();
+    if (term < node.min_term) {
+        return Violation{ViolationKind::TermWentBackwards,
+                         who + " went from term " + text(node.min_term) + " to " + text(term)};
+    }
+    const bool new_term = term > node.min_term;
+    node.min_term = term;
+
+    if (raft.commit() < node.commit) {
+        return Violation{
+            ViolationKind::CommitWentBackwards,
+            who + " went from commit index " + text(node.commit) + " to " + text(raft.commit())};
+    }
+    while (node.commit < raft.commit()) {
+        const auto at = static_cast<size_t>(node.commit++);
+        const uint64_t prefix = node.prefix.at(at);
+        if (at == committed_.size()) committed_.push_back({prefix, term});
+        if (committed_[at].prefix != prefix) {
+            return Violation{ViolationKind::CommittedChanged,
+                             who + " committed a different entry " + text(node.commit)};
+        }
+    }
+
+    if (raft.role() != Role::Leader) return std::nullopt;
+    const auto [it, first_seen] = leaders_.try_emplace(term, raft.id());
+    if (it->second != raft.id()) {
+        return Violation{ViolationKind::TwoLeaders, "nodes " + text(it->second) + " and " +
+                                                        text(raft.id()) + " both led term " +
+                                                        text(term)};
+    }
+    if (!first_seen && !new_term) return std::nullopt;
+    // Entries may already have been committed in later terms that this leader cannot know about.
+    size_t count = committed_.size();
+    while (count > 0 && committed_[count - 1].seen_in >= term) --count;
+    if (count > 0 &&
+        (node.prefix.size() < count || node.prefix[count - 1] != committed_[count - 1].prefix)) {
+        return Violation{
+            ViolationKind::LeaderIncomplete,
+            who + " leads term " + text(term) + " without committed entry " + text(count)};
+    }
+    return std::nullopt;
 }
 
 void Invariants::persisted(NodeId node, Term term) {
-    Term& durable = durable_term_[node];
+    Term& durable = nodes_[node].durable_term;
     durable = std::max(durable, term);
 }
 
-void Invariants::crashed(NodeId node) { min_term_[node] = durable_term_[node]; }
+void Invariants::crashed(NodeId node) {
+    NodeView& view = nodes_[node];
+    view.min_term = view.durable_term;
+    view.commit = 0;  // Raft relearns it after a restart.
+}
 
 }  // namespace faultline

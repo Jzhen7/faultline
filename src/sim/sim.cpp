@@ -9,6 +9,7 @@ namespace faultline {
 namespace {
 
 constexpr uint64_t kMillion = 1'000'000;
+constexpr uint64_t kCheckerBudget = 2'000'000;
 
 const char* name(MsgType type) {
     switch (type) {
@@ -20,10 +21,10 @@ const char* name(MsgType type) {
             return "Vote";
         case MsgType::VoteReply:
             return "VoteReply";
-        case MsgType::Heartbeat:
-            return "Heartbeat";
-        case MsgType::HeartbeatReply:
-            return "HeartbeatReply";
+        case MsgType::Append:
+            return "Append";
+        case MsgType::AppendReply:
+            return "AppendReply";
     }
     return "?";
 }
@@ -40,6 +41,41 @@ const char* name(Role role) {
             return "leader";
     }
     return "?";
+}
+
+std::string text(uint64_t v) { return std::to_string(v); }
+
+std::string text(const Request& r) {
+    std::string out = "client " + text(r.client) + " #" + text(r.number) + " ";
+    switch (r.op.type) {
+        case OpType::Get:
+            return out + "get " + r.op.key;
+        case OpType::Put:
+            return out + "put " + r.op.key + "=" + r.op.value;
+        case OpType::Delete:
+            return out + "delete " + r.op.key;
+        case OpType::CompareAndSwap:
+            return out + "swap " + r.op.key + " from " + r.op.expected.value_or("(absent)") +
+                   " to " + r.op.value;
+    }
+    return out;
+}
+
+void add(TraceHash& hash, const Message& m) {
+    hash.add(static_cast<uint8_t>(m.type));
+    hash.add(m.term);
+    hash.add(static_cast<uint8_t>(m.granted));
+    hash.add(m.index);
+    hash.add(m.log_term);
+    hash.add(uint64_t{m.entries.size()});
+    for (const Entry& e : m.entries) {
+        hash.add(e.term);
+        hash.add(e.command);
+    }
+    hash.add(m.commit);
+    hash.add(m.read_round);
+    hash.add(m.conflict_term);
+    hash.add(m.conflict_index);
 }
 
 }  // namespace
@@ -60,30 +96,31 @@ Simulation::Simulation(RunSpec spec, bool keep_trace)
     for (size_t i = 0; i < spec_.script.size(); ++i) schedule_fault(i);
     queue_.emplace(std::pair{spec_.config.duration, kHealSeq}, Event{});
     for (NodeId id = 0; id < spec_.config.nodes; ++id) start(id);
+    for (uint32_t id = 0; id < spec_.config.clients; ++id) {
+        clients_.push_back({Rng::stream(spec_.seed, {6, id}), {}, {}, 0, false, 0, 0, {}});
+        clients_.back().request.client = id;
+        client_sleep(id, clients_.back().rng.range(0, spec_.config.think_max));
+    }
 }
 
 bool Simulation::step() {
     if (done_) return false;
     // Every running node always has a timer, and healing restarts every node.
     assert(!queue_.empty());
-    const auto item = queue_.extract(queue_.begin());
-    const Event& event = item.mapped();
-    if (healed_ && item.key().first > spec_.config.duration + spec_.config.liveness_limit) {
-        now_ = spec_.config.duration + spec_.config.liveness_limit;
-        fail({ViolationKind::NoLeader, "all nodes healthy, but no agreed leader within the limit"});
+    const uint64_t limit = spec_.config.duration + spec_.config.liveness_limit;
+    if (healed_ && queue_.begin()->first.first > limit) {
+        now_ = limit;
+        check(Violation{ViolationKind::NoProgress,
+                        "everything healed, but no agreed leader and new write within the limit"});
     } else {
+        const auto item = queue_.extract(queue_.begin());
+        const Event& event = item.mapped();
         now_ = item.key().first;
         ++result_.stats.events;
         dispatch(event);
-        record(item.key().second, event);
-        const Machine& m = machines_[event.node];
-        if (m.node) {
-            const Raft& raft = m.node->raft();
-            if (auto broken = invariants_.observe(event.node, raft.role(), raft.term())) {
-                fail(std::move(*broken));
-            }
-        }
-        if (healed_ && settled()) done_ = true;
+        record(item.key().first, item.key().second, event);
+        if (const Raft* r = raft(event.node)) check(invariants_.observe(*r));
+        if (!done_ && healed_ && settled()) finish();
     }
     result_.hash = hash_.value();
     result_.stats.elections = invariants_.terms_with_leader();
@@ -93,35 +130,81 @@ bool Simulation::step() {
 
 void Simulation::dispatch(const Event& event) {
     Machine& m = machines_[event.node];
+    const bool at_node = event.kind == EventKind::Deliver || event.kind == EventKind::Timer ||
+                         event.kind == EventKind::DiskDone ||
+                         event.kind == EventKind::ClientRequest;
+    if (at_node && !m.node) return;
+    if (at_node && m.paused) {
+        m.backlog.push_back(event);
+        return;
+    }
     switch (event.kind) {
         case EventKind::Deliver:
-            if (m.node) drive(event.node, Receive{event.from, event.msg});
+            if (!cut_.contains({event.from, event.node})) {
+                drive(event.node, Receive{event.from, event.msg});
+            }
             break;
         case EventKind::Timer:
-            if (m.node && event.life == m.life && event.tag == m.timer) drive(event.node, Tick{});
+            if (event.life == m.life && event.tag == m.timer) drive(event.node, Tick{});
             break;
         case EventKind::DiskDone:
-            if (m.node && event.life == m.life) {
+            if (event.life == m.life) {
                 assert(!m.writes.empty() && m.writes.front().op == event.tag);
-                m.durable = m.writes.front().state;
+                m.durable.apply(m.writes.front().write);
                 m.writes.pop_front();
-                invariants_.persisted(event.node, m.durable.term);
+                invariants_.persisted(event.node, m.durable.hard.term);
                 drive(event.node, DiskComplete{event.tag});
             }
             break;
+        case EventKind::ClientRequest:
+            drive(event.node, event.request);
+            break;
+        case EventKind::ClientReply:
+            client_reply(event.client, event.reply);
+            break;
+        case EventKind::ClientWake:
+            if (event.tag == clients_[event.client].timer) client_wake(event.client);
+            break;
         case EventKind::FaultInjected:
-            if (event.fault == FaultKind::Crash) {
-                crash(event.node);
-            } else if (!m.node) {
-                start(event.node);
-            }
+            dispatch_fault(event);
             break;
         case EventKind::Heal:
-            healed_ = true;
-            for (NodeId id = 0; id < spec_.config.nodes; ++id) {
-                if (!machines_[id].node) start(id);
-            }
+            heal();
             break;
+    }
+}
+
+void Simulation::dispatch_fault(const Event& event) {
+    Machine& m = machines_[event.node];
+    switch (event.fault) {
+        case FaultKind::Crash:
+            crash(event.node);
+            break;
+        case FaultKind::Restart:
+            if (!m.node) start(event.node);
+            break;
+        case FaultKind::Pause:
+            if (m.node) m.paused = true;
+            break;
+        case FaultKind::Resume:
+            resume(event.node);
+            break;
+        case FaultKind::Cut:
+            cut_.insert({event.node, event.from});
+            break;
+        case FaultKind::Join:
+            cut_.erase({event.node, event.from});
+            break;
+    }
+}
+
+void Simulation::heal() {
+    healed_ = true;
+    healed_history_ = history_.size();
+    cut_.clear();
+    for (NodeId id = 0; id < spec_.config.nodes; ++id) {
+        resume(id);
+        if (!machines_[id].node) start(id);
     }
 }
 
@@ -133,42 +216,57 @@ Node& Simulation::running(NodeId id) {
 
 void Simulation::drive(NodeId id, const Input& input) {
     Machine& m = machines_[id];
-    for (const Output& output : running(id).step(local_time(m), input)) {
-        if (const auto* envelope = std::get_if<Envelope>(&output)) {
-            transmit(id, *envelope);
-        } else if (const auto* write = std::get_if<Persist>(&output)) {
-            m.writes.push_back(*write);
+    Node& node = running(id);
+    std::vector<Output> outputs = node.step(local_time(m), input);
+    if (const Index first = node.take_log_changes(); first != 0) {
+        std::vector<Entry> entries;
+        for (Index i = first; i <= node.raft().last_index(); ++i) {
+            entries.push_back(node.raft().entry(i));
+        }
+        check(invariants_.log_changed(id, first, entries));
+    }
+    for (Output& output : outputs) {
+        Event e;
+        if (auto* envelope = std::get_if<Envelope>(&output)) {
+            if (cut_.contains({id, envelope->to})) continue;
+            e.kind = EventKind::Deliver;
+            e.node = envelope->to;
+            e.from = id;
+            e.msg = std::move(envelope->msg);
+            e.sent = now_;
+            transmit(e);
+        } else if (auto* persist = std::get_if<Persist>(&output)) {
             const uint64_t took = disk_rng_.range(spec_.config.disk_min, spec_.config.disk_max);
             m.disk_free_at = std::max(m.disk_free_at, now_) + took;
-            Event e;
             e.kind = EventKind::DiskDone;
             e.node = id;
-            e.tag = write->op;
+            e.tag = persist->op;
             e.life = m.life;
-            schedule(m.disk_free_at, e);
+            m.writes.push_back(std::move(*persist));
+            schedule(m.disk_free_at, std::move(e));
+        } else if (auto* reply = std::get_if<Reply>(&output)) {
+            e.kind = EventKind::ClientReply;
+            e.node = id;
+            e.client = static_cast<uint32_t>(reply->client);
+            e.reply = std::move(*reply);
+            transmit(e);
         } else if (const auto* timer = std::get_if<SetTimer>(&output)) {
             set_timer(id, timer->at);
         }
     }
 }
 
-void Simulation::transmit(NodeId from, const Envelope& envelope) {
+void Simulation::transmit(const Event& event) {
     int copies = 1;
     if (!healed_) {
         if (network_rng_.chance(spec_.config.loss_ppm)) return;
         if (network_rng_.chance(spec_.config.duplicate_ppm)) copies = 2;
     }
-    Event e;
-    e.kind = EventKind::Deliver;
-    e.node = envelope.to;
-    e.from = from;
-    e.msg = envelope.msg;
-    e.sent = now_;
     for (int i = 0; i < copies; ++i) {
         // Independent delays are what reorder messages.
-        const SimTime delay =
+        const uint64_t delay =
             network_rng_.range(spec_.config.latency_min, spec_.config.latency_max);
-        schedule(now_ + delay, e);
+        schedule(now_ + delay, event);
     }
 }
 
@@ -176,10 +274,12 @@ void Simulation::crash(NodeId id) {
     Machine& m = machines_[id];
     if (!m.node) return;
     m.node.reset();
+    m.paused = false;
+    m.backlog.clear();
     ++result_.stats.crashes;
     // Any number of the unconfirmed writes, oldest first, may have reached the disk.
     const uint64_t kept = disk_rng_.range(0, m.writes.size());
-    if (kept > 0) m.durable = m.writes[static_cast<size_t>(kept - 1)].state;
+    for (size_t i = 0; i < kept; ++i) m.durable.apply(m.writes[i].write);
     m.writes.clear();
     invariants_.crashed(id);
 }
@@ -194,8 +294,16 @@ void Simulation::start(NodeId id) {
     cfg.heartbeat = spec_.config.heartbeat;
     cfg.election_min = spec_.config.election_min;
     cfg.election_max = spec_.config.election_max;
+    cfg.max_batch = spec_.config.max_batch;
+    check(invariants_.log_changed(id, 1, m.durable.log));
     m.node.emplace(cfg, m.durable, Rng::stream(spec_.seed, {5, id, m.life}), local_time(m));
     set_timer(id, m.node->raft().deadline());
+}
+
+void Simulation::resume(NodeId id) {
+    Machine& m = machines_[id];
+    m.paused = false;
+    for (Event& event : std::exchange(m.backlog, {})) schedule(now_, std::move(event));
 }
 
 void Simulation::set_timer(NodeId id, SimTime local) {
@@ -208,15 +316,106 @@ void Simulation::set_timer(NodeId id, SimTime local) {
     e.node = id;
     e.tag = ++m.timer;
     e.life = m.life;
-    schedule(std::max(at, now_), e);
+    schedule(std::max(at, now_), std::move(e));
 }
 
 SimTime Simulation::local_time(const Machine& m) const {
     return m.clock_start + now_ * m.clock_rate / kMillion;
 }
 
-// Every node is up and follows the same leader in the same term.
+void Simulation::client_wake(uint32_t id) {
+    Client& c = clients_[id];
+    if (!c.operation) {
+        client_start(id);
+    } else if (now_ >= c.give_up_at) {
+        ++result_.stats.unknown;
+        client_finish(id);
+    } else {  // No answer yet. Repeat the same request, perhaps elsewhere.
+        if (!c.redirected) {
+            c.target = static_cast<NodeId>(c.rng.range(0, spec_.config.nodes - 1));
+        }
+        client_send(id);
+    }
+}
+
+void Simulation::client_start(uint32_t id) {
+    Client& c = clients_[id];
+    ++c.request.number;
+    Op& op = c.request.op;
+    op = {};
+    op.key = "k" + text(c.rng.range(0, spec_.config.keys - 1));
+    const std::string unique = text(id) + "." + text(c.request.number);
+    const uint64_t what = c.rng.range(0, 99);
+    if (what < 40) {
+        op.type = OpType::Get;
+        op.value = "";
+    } else if (what < 70) {
+        op.type = OpType::Put;
+        op.value = unique;
+    } else if (what < 80) {
+        op.type = OpType::Delete;
+    } else {
+        op.type = OpType::CompareAndSwap;
+        op.value = unique;
+        op.expected = c.last_seen[op.key];
+    }
+    c.operation = history_.size();
+    c.give_up_at = now_ + spec_.config.give_up_after;
+    history_.push_back({id, op, ++next_moment_, std::nullopt, {}});
+    client_send(id);
+}
+
+void Simulation::client_send(uint32_t id) {
+    Client& c = clients_[id];
+    c.redirected = false;
+    Event e;
+    e.kind = EventKind::ClientRequest;
+    e.node = c.target;
+    e.request = c.request;
+    transmit(e);
+    client_sleep(id, spec_.config.retry_after);
+}
+
+void Simulation::client_reply(uint32_t id, const Reply& reply) {
+    Client& c = clients_[id];
+    if (!c.operation || reply.number != c.request.number) return;  // Late or repeated.
+    if (!reply.result) {
+        if (c.redirected) return;  // A duplicate must not turn into another request.
+        c.target =
+            reply.leader.value_or(static_cast<NodeId>(c.rng.range(0, spec_.config.nodes - 1)));
+        // Not at once, or clients would spin while there is no leader.
+        c.redirected = true;
+        client_sleep(id, c.rng.range(1'000, 20'000));
+        return;
+    }
+    Operation& op = history_[*c.operation];
+    op.finished = ++next_moment_;
+    op.result = *reply.result;
+    ++result_.stats.operations;
+    if (op.op.type == OpType::Get) c.last_seen[op.op.key] = reply.result->value;
+    if (healed_ && *c.operation >= healed_history_ && op.op.type != OpType::Get) {
+        wrote_after_healing_ = true;
+    }
+    client_finish(id);
+}
+
+void Simulation::client_finish(uint32_t id) {
+    Client& c = clients_[id];
+    c.operation.reset();
+    client_sleep(id, c.rng.range(0, spec_.config.think_max));
+}
+
+void Simulation::client_sleep(uint32_t id, uint64_t delay) {
+    Event e;
+    e.kind = EventKind::ClientWake;
+    e.client = id;
+    e.tag = ++clients_[id].timer;
+    schedule(now_ + delay, std::move(e));
+}
+
+// Every node is up and follows the same leader in the same term, and a new write got through.
 bool Simulation::settled() const {
+    if (!clients_.empty() && !wrote_after_healing_) return false;
     std::optional<NodeId> leader;
     std::optional<Term> term;
     bool leader_agrees = false;
@@ -233,8 +432,18 @@ bool Simulation::settled() const {
     return leader_agrees;
 }
 
-void Simulation::schedule(uint64_t at, const Event& event) {
-    queue_.emplace(std::pair{at, next_seq_++}, event);
+void Simulation::finish() {
+    done_ = true;
+    const LinearizabilityResult history = check_linearizable(history_, kCheckerBudget);
+    result_.inconclusive = history.verdict == Verdict::Inconclusive;
+    if (history.verdict == Verdict::NotLinearizable) {
+        check(Violation{ViolationKind::NotLinearizable,
+                        "no order of operations on key " + history.key + " explains the answers"});
+    }
+}
+
+void Simulation::schedule(uint64_t at, Event event) {
+    queue_.emplace(std::pair{at, next_seq_++}, std::move(event));
 }
 
 void Simulation::schedule_fault(size_t index) {
@@ -242,8 +451,9 @@ void Simulation::schedule_fault(size_t index) {
     Event e;
     e.kind = EventKind::FaultInjected;
     e.node = f.node;
+    e.from = f.peer;
     e.fault = f.kind;
-    queue_.emplace(std::pair{f.at, uint64_t{index}}, e);
+    queue_.emplace(std::pair{f.at, uint64_t{index}}, std::move(e));
 }
 
 void Simulation::advance_to(uint64_t time) {
@@ -251,9 +461,10 @@ void Simulation::advance_to(uint64_t time) {
     if (!done_) now_ = std::max(now_, time);
 }
 
-bool Simulation::inject(FaultKind kind, NodeId node) {
+bool Simulation::inject(Fault fault) {
     if (done_ || healed_) return false;
-    spec_.script.push_back({now_ + 1, kind, node});
+    fault.at = now_ + 1;
+    spec_.script.push_back(fault);
     if (!validate(spec_).empty()) {
         spec_.script.pop_back();
         return false;
@@ -266,7 +477,7 @@ std::vector<Simulation::InFlight> Simulation::in_flight() const {
     std::vector<InFlight> found;
     for (const auto& [key, e] : queue_) {
         if (e.kind == EventKind::Deliver) {
-            found.push_back({e.from, e.node, e.msg, e.sent, key.first});
+            found.push_back({e.from, e.node, &e.msg, e.sent, key.first});
         }
     }
     return found;
@@ -277,61 +488,88 @@ const Raft* Simulation::raft(NodeId id) const {
     return node ? &node->raft() : nullptr;
 }
 
-void Simulation::fail(Violation violation) {
-    result_.violation = std::move(violation);
+// Keeps the first violation and ends the run.
+void Simulation::check(const std::optional<Violation>& violation) {
+    if (!violation || result_.violation) return;
+    result_.violation = violation;
     result_.failed_at = now_;
     done_ = true;
 }
 
-void Simulation::record(uint64_t seq, const Event& event) {
-    hash_.add(now_);
+void Simulation::record(uint64_t at, uint64_t seq, const Event& event) {
+    hash_.add(at);
     hash_.add(seq);
     hash_.add(static_cast<uint8_t>(event.kind));
     hash_.add(event.node);
     hash_.add(event.from);
-    hash_.add(static_cast<uint8_t>(event.msg.type));
-    hash_.add(event.msg.term);
-    hash_.add(static_cast<uint8_t>(event.msg.granted));
     hash_.add(event.tag);
     hash_.add(event.life);
+    hash_.add(event.client);
     hash_.add(static_cast<uint8_t>(event.fault));
-    const Machine& m = machines_[event.node];
-    hash_.add(static_cast<uint8_t>(m.node.has_value()));
-    if (m.node) {
-        hash_.add(static_cast<uint8_t>(m.node->raft().role()));
-        hash_.add(m.node->raft().term());
+    if (event.kind == EventKind::Deliver) add(hash_, event.msg);
+    if (event.kind == EventKind::ClientRequest) hash_.add(encode(event.request));
+    if (event.kind == EventKind::ClientReply) {
+        const std::optional<Result>& result = event.reply.result;
+        hash_.add(event.reply.number);
+        hash_.add(static_cast<uint8_t>(result ? (result->ok ? 2 : 1) : 0));
+        hash_.add(result && result->value ? *result->value : std::string("-"));
     }
-    if (!keep_trace_) return;
+    if (const Raft* r = raft(event.node)) {
+        hash_.add(static_cast<uint8_t>(r->role()));
+        hash_.add(r->term());
+        hash_.add(r->commit());
+        hash_.add(r->last_index());
+    }
+    if (keep_trace_) {
+        result_.trace.push_back(text(at) + "us #" + text(seq) + " " + describe(event));
+    }
+}
 
-    std::string line = std::to_string(now_) + "us #" + std::to_string(seq) + " ";
-    const std::string node = "node " + std::to_string(event.node);
+std::string Simulation::describe(const Event& event) const {
+    const std::string node = "node " + text(event.node);
+    std::string line;
     switch (event.kind) {
-        case EventKind::Deliver:
-            line += node + " <- " + std::to_string(event.from) + " " + name(event.msg.type) +
-                    " term " + std::to_string(event.msg.term);
-            if (event.msg.type == MsgType::PreVoteReply || event.msg.type == MsgType::VoteReply) {
-                line += event.msg.granted ? " granted" : " refused";
+        case EventKind::Deliver: {
+            const Message& m = event.msg;
+            line = node + " <- " + text(event.from) + " " + name(m.type) + " term " + text(m.term) +
+                   " index " + text(m.index);
+            if (m.type == MsgType::Append) {
+                line += " +" + text(m.entries.size()) + " entries, commit " + text(m.commit);
+            } else if (m.type != MsgType::PreVote && m.type != MsgType::Vote) {
+                line += m.granted ? " yes" : " no";
             }
+            if (cut_.contains({event.from, event.node})) line += " (lost: link is cut)";
             break;
+        }
         case EventKind::Timer:
-            line += node + " timer";
+            line = node + " timer";
             break;
         case EventKind::DiskDone:
-            line += node + " disk write " + std::to_string(event.tag) + " done";
+            line = node + " disk write " + text(event.tag) + " done";
             break;
+        case EventKind::ClientRequest:
+            line = node + " <- " + text(event.request);
+            break;
+        case EventKind::ClientReply: {
+            const std::optional<Result>& r = event.reply.result;
+            line = "client " + text(event.client) + " #" + text(event.reply.number) + " <- " + node;
+            if (!r) return line + " not the leader";
+            return line + (r->ok ? " ok " : " failed ") + r->value.value_or("");
+        }
+        case EventKind::ClientWake:
+            return "client " + text(event.client) + " timer";
         case EventKind::FaultInjected:
-            line += std::string("FAULT ") + faultline::name(event.fault) + " " + node;
+            line = std::string("FAULT ") + faultline::name(event.fault) + " " + node;
+            if (has_peer(event.fault)) line += " -> " + text(event.from);
             break;
         case EventKind::Heal:
-            line += "HEAL everything";
-            break;
+            return "HEAL everything";
     }
-    if (event.kind != EventKind::Heal) {
-        line += m.node ? std::string(" => ") + name(m.node->raft().role()) + ", term " +
-                             std::to_string(m.node->raft().term())
-                       : " => down";
-    }
-    result_.trace.push_back(std::move(line));
+    const Raft* r = raft(event.node);
+    if (r == nullptr) return line + " => down";
+    return line + " => " + name(r->role()) + ", term " + text(r->term()) + ", log " +
+           text(r->last_index()) + ", commit " + text(r->commit()) +
+           (machines_[event.node].paused ? ", paused" : "");
 }
 
 RunResult run(const RunSpec& spec, bool keep_trace) {
@@ -346,7 +584,7 @@ std::string hash_line(uint64_t seed) {
     const uint64_t hash = run(random_run(seed, nodes, 10'000'000)).hash;
     std::string hex;
     for (int shift = 60; shift >= 0; shift -= 4) hex += "0123456789abcdef"[(hash >> shift) & 15];
-    return std::to_string(seed) + " " + std::to_string(nodes) + " " + hex;
+    return text(seed) + " " + text(nodes) + " " + hex;
 }
 
 }  // namespace faultline

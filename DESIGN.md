@@ -24,11 +24,27 @@ in the core. `SPEC.md` first called for Rust; it was changed before milestone 1 
 - **Election timer.** Resets on granting a vote, hearing from the current leader, or starting an
   election. A leader stepping down also gets a new one, because it had none.
 
-## Persistence
-Raft reports what must be durable; `Node` holds back every message until all writes issued before
-it are confirmed. That is stricter than necessary, and simple.
+- **Backtracking.** A refusal names the conflicting term and where it starts, so the leader skips a
+  whole term at a time. It then probes that position until something is accepted.
+- **Reads.** A read starts a numbered round, which followers echo. It is served once a majority has
+  answered that round or a later one, and never before an entry from the leader's term commits.
+- **Client requests.** A retry may be proposed twice; the state machine applies only the first. An
+  answer older than the client's latest request is dropped, because the client has moved on.
 
-Milestone 1 uses a stand-in disk that replaces term and vote atomically. On a crash, any number of
+## Checking
+- Each log position gets a hash of everything up to it. Comparing two hashes compares two prefixes,
+  so log matching, committed entries and leader completeness are checked after every event.
+- A leader is only required to hold entries committed in earlier terms. A delayed vote can elect a
+  leader for an old term after a newer one has already committed entries.
+- Linearizability is searched per key. Running out of budget is reported as inconclusive, which
+  counts as a failure in `fuzz`.
+
+## Persistence
+Raft reports what must be durable; `Node` holds back every message until all changes made before it
+are confirmed. That is stricter than necessary, and simple. At most one write is in flight, and changes
+made meanwhile share the next one.
+
+Until milestone 4, a stand-in disk applies each write atomically. On a crash, any number of
 the unconfirmed writes, oldest first, may survive.
 
 ## Simulator
@@ -37,6 +53,8 @@ the unconfirmed writes, oldest first, may survive.
   failure can be saved, replayed and shrunk like any other run.
 - Faults are numbered by their place in the script, below all other events. A fault injected by a
   click therefore gets the same place in the order when the saved script is replayed.
+- One run in four isolates nodes one after another and sends one or two entries at a time. Without
+  these runs, deliberate bug 3 survives.
 - The trace hash is 64-bit FNV-1a over each event and the resulting role and term. It detects
   divergence; it is not cryptographic.
 - `tests/golden_hashes.txt` pins 40 hashes, which must match on every platform and in

@@ -201,8 +201,8 @@ export function App() {
 
       <footer>
         <p>
-          This is a simulation running in your browser. This early version only chooses leaders; it
-          does not store data yet. <a href="https://github.com/Jzhen7/faultline">Source code</a>
+          This is a simulation running in your browser. So far this page only shows how
+          leaders are chosen; the database itself runs in the simulator and comes here next. <a href="https://github.com/Jzhen7/faultline">Source code</a>
         </p>
       </footer>
     </main>

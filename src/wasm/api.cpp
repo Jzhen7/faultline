@@ -29,8 +29,8 @@ const char* role_name(const Raft* raft) {
 
 const char* kind_name(MsgType type) {
     switch (type) {
-        case MsgType::Heartbeat:
-        case MsgType::HeartbeatReply:
+        case MsgType::Append:
+        case MsgType::AppendReply:
             return "heartbeat";
         default:
             return "vote";
@@ -59,7 +59,8 @@ EMSCRIPTEN_KEEPALIVE void fl_advance(uint32_t microseconds) {
 }
 
 EMSCRIPTEN_KEEPALIVE int fl_set_running(uint32_t node, int running) {
-    return sim && sim->inject(running != 0 ? FaultKind::Restart : FaultKind::Crash, node) ? 1 : 0;
+    return sim && sim->inject({0, running != 0 ? FaultKind::Restart : FaultKind::Crash, node}) ? 1
+                                                                                               : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE const char* fl_state() {
@@ -81,7 +82,7 @@ EMSCRIPTEN_KEEPALIVE const char* fl_state() {
     bool first = true;
     for (const Simulation::InFlight& m : sim->in_flight()) {
         out << (first ? "" : ",") << "{\"from\":" << m.from << ",\"to\":" << m.to << ",\"kind\":\""
-            << kind_name(m.msg.type) << "\",\"sent\":" << m.sent << ",\"arrives\":" << m.arrives
+            << kind_name(m.msg->type) << "\",\"sent\":" << m.sent << ",\"arrives\":" << m.arrives
             << "}";
         first = false;
     }

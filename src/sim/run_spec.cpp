@@ -33,6 +33,12 @@ constexpr std::array kFields = {
     Field{"heartbeat", nullptr, &SimConfig::heartbeat},
     Field{"election_min", nullptr, &SimConfig::election_min},
     Field{"election_max", nullptr, &SimConfig::election_max},
+    Field{"max_batch", &SimConfig::max_batch, nullptr},
+    Field{"clients", &SimConfig::clients, nullptr},
+    Field{"keys", &SimConfig::keys, nullptr},
+    Field{"think_max", nullptr, &SimConfig::think_max},
+    Field{"retry_after", nullptr, &SimConfig::retry_after},
+    Field{"give_up_after", nullptr, &SimConfig::give_up_after},
     Field{"liveness_limit", nullptr, &SimConfig::liveness_limit},
 };
 
@@ -60,7 +66,28 @@ bool set_field(SimConfig& config, const std::string& key, const std::string& wor
 
 }  // namespace
 
-const char* name(FaultKind kind) { return kind == FaultKind::Crash ? "crash" : "restart"; }
+constexpr std::array kFaultNames = {"crash", "restart", "pause", "resume", "cut", "join"};
+
+const char* name(FaultKind kind) { return kFaultNames.at(static_cast<size_t>(kind)); }
+
+bool has_peer(FaultKind kind) { return kind == FaultKind::Cut || kind == FaultKind::Join; }
+
+namespace {
+
+// Cuts the links from every node in `side` to every other node, and back unless `one_way`.
+void add_partition(RunSpec& spec, uint64_t from, uint64_t until, uint64_t side, bool one_way) {
+    for (uint32_t a = 0; a < spec.config.nodes; ++a) {
+        for (uint32_t b = 0; b < spec.config.nodes; ++b) {
+            const bool a_in = ((side >> a) & 1) == 1;
+            const bool b_in = ((side >> b) & 1) == 1;
+            if (a_in == b_in || (one_way && b_in)) continue;
+            spec.script.push_back({from, FaultKind::Cut, a, b});
+            spec.script.push_back({until, FaultKind::Join, a, b});
+        }
+    }
+}
+
+}  // namespace
 
 RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration) {
     RunSpec spec;
@@ -70,7 +97,7 @@ RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration) {
     c.duration = duration;
     Rng rng = Rng::stream(seed, {1});
 
-    const uint64_t mood = rng.range(0, 2);  // 0 calm, 1 rough, 2 brutal
+    const uint64_t mood = rng.range(0, 3);  // 0 calm, 1 rough, 2 brutal, 3 musical chairs
     if (mood > 0) {
         c.loss_ppm = static_cast<uint32_t>(rng.range(0, mood == 1 ? 20'000 : 250'000));
         c.duplicate_ppm = static_cast<uint32_t>(rng.range(0, mood == 1 ? 20'000 : 250'000));
@@ -80,18 +107,56 @@ RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration) {
         if (rng.chance(500'000)) c.election_max = c.election_min + rng.range(1'000, 50'000);
     }
 
-    const uint64_t gap_max = mood == 0 ? duration : mood == 1 ? 2'000'000 : 300'000;
-    const uint64_t down_max = mood == 2 ? 300'000 : 2'000'000;
+    c.clients = static_cast<uint32_t>(rng.range(2, 5));
+    c.keys = static_cast<uint32_t>(rng.range(1, 3));
+    c.think_max = rng.range(1'000, 100'000);
+    if (rng.chance(300'000)) c.max_batch = static_cast<uint32_t>(rng.range(1, 4));
+
+    if (mood == 3) {
+        // Isolate one node after another, so that leadership keeps moving between nodes whose logs
+        // have drifted apart, and let them catch up only one or two entries at a time.
+        c.loss_ppm = 0;
+        c.max_batch = static_cast<uint32_t>(rng.range(1, 2));
+        c.think_max = rng.range(1'000, 20'000);
+        c.clients = 5;
+        const uint64_t longest = rng.range(300'000, 900'000);
+        for (uint64_t at = rng.range(1, longest); at < duration;) {
+            const auto node = static_cast<uint32_t>(rng.range(0, nodes - 1));
+            const uint64_t until = std::min(at + rng.range(50'000, longest), duration);
+            if (rng.chance(200'000)) {
+                spec.script.push_back({at, FaultKind::Crash, node});
+                spec.script.push_back({until, FaultKind::Restart, node});
+            } else {
+                add_partition(spec, at, until, uint64_t{1} << node, false);
+            }
+            at = until + rng.range(0, 30'000);
+            if (spec.script.size() + 40 > kMaxFaults) break;
+        }
+    }
+
+    const uint64_t gap_max = mood == 0 ? duration : mood == 1 ? 2'000'000 : 400'000;
+    const uint64_t length_max = mood == 2 ? 600'000 : 2'000'000;
     uint64_t now = 0;
-    while (true) {
+    while (mood != 3) {
         now += rng.range(1'000, std::max<uint64_t>(gap_max, 1'000));
-        if (now >= duration || spec.script.size() + 2 > kMaxFaults) break;
+        if (now >= duration || spec.script.size() + 40 > kMaxFaults) break;
         const auto node = static_cast<uint32_t>(rng.range(0, nodes - 1));
-        // Half of the outages are very short: a node that is back within the same election is
-        // the one that can do damage if it forgot something.
-        const uint64_t down = rng.chance(500'000) ? rng.range(1, 10'000) : rng.range(1, down_max);
-        spec.script.push_back({now, FaultKind::Crash, node});
-        spec.script.push_back({std::min(now + down, duration), FaultKind::Restart, node});
+        // Half of the faults are very short: a node that is back within the same election is the
+        // one that can do damage if it forgot something.
+        const uint64_t length =
+            rng.chance(500'000) ? rng.range(1, 10'000) : rng.range(1, length_max);
+        const uint64_t until = std::min(now + length, duration);
+        const uint64_t what = rng.range(0, 9);
+        if (what < 5) {
+            spec.script.push_back({now, FaultKind::Crash, node});
+            spec.script.push_back({until, FaultKind::Restart, node});
+        } else if (what < 6) {
+            spec.script.push_back({now, FaultKind::Pause, node});
+            spec.script.push_back({until, FaultKind::Resume, node});
+        } else {
+            const uint64_t side = rng.range(1, (uint64_t{1} << nodes) - 2);
+            add_partition(spec, now, until, side, rng.chance(300'000));
+        }
     }
     std::stable_sort(spec.script.begin(), spec.script.end(),
                      [](const Fault& a, const Fault& b) { return a.at < b.at; });
@@ -114,9 +179,15 @@ std::string validate(const RunSpec& spec) {
     }
     if (c.loss_ppm > 1'000'000 || c.duplicate_ppm > 1'000'000) return "rate is over 100%";
     if (c.drift_ppm > 100'000) return "drift is over 10%";
+    if (c.max_batch == 0 || c.max_batch > 10'000) return "bad max_batch";
+    if (c.clients > 100) return "too many clients";
+    if (c.keys == 0 || c.keys > 1'000) return "bad number of keys";
+    if (c.think_max > kHour || c.give_up_after > kHour) return "client time is over one hour";
+    if (c.retry_after == 0 || c.retry_after > c.give_up_after) return "bad retry_after";
     if (spec.script.size() > kMaxFaults) return "too many faults";
     for (const Fault& f : spec.script) {
-        if (f.node >= c.nodes) return "fault names a node that does not exist";
+        if (f.node >= c.nodes || f.peer >= c.nodes) return "fault names a node that does not exist";
+        if (has_peer(f.kind) && f.node == f.peer) return "a node has no link to itself";
         if (f.at > c.duration) return "fault is after the end of the run";
     }
     return "";
@@ -135,7 +206,9 @@ std::string to_text(const RunSpec& spec) {
         out << "\n";
     }
     for (const Fault& f : spec.script) {
-        out << "fault " << f.at << " " << name(f.kind) << " " << f.node << "\n";
+        out << "fault " << f.at << " " << name(f.kind) << " " << f.node;
+        if (has_peer(f.kind)) out << " " << f.peer;
+        out << "\n";
     }
     return out.str();
 }
@@ -164,14 +237,21 @@ ParsedRun parse_run(const std::string& text) {
         } else if (key == "fault") {
             Fault f;
             uint64_t node = 0;
-            if (words.size() != 4 ||
+            uint64_t peer = 0;
+            constexpr uint64_t kMax32 = std::numeric_limits<uint32_t>::max();
+            const auto kind = words.size() < 4
+                                  ? kFaultNames.end()
+                                  : std::find(kFaultNames.begin(), kFaultNames.end(), words[2]);
+            if (kind == kFaultNames.end()) return fail("bad fault");
+            f.kind = static_cast<FaultKind>(kind - kFaultNames.begin());
+            if (words.size() != (has_peer(f.kind) ? 5U : 4U) ||
                 !parse_number(words[1], std::numeric_limits<uint64_t>::max(), f.at) ||
-                !parse_number(words[3], std::numeric_limits<uint32_t>::max(), node) ||
-                (words[2] != "crash" && words[2] != "restart")) {
+                !parse_number(words[3], kMax32, node) ||
+                (has_peer(f.kind) && !parse_number(words[4], kMax32, peer))) {
                 return fail("bad fault");
             }
-            f.kind = words[2] == "crash" ? FaultKind::Crash : FaultKind::Restart;
             f.node = static_cast<uint32_t>(node);
+            f.peer = static_cast<uint32_t>(peer);
             if (run.spec.script.size() == kMaxFaults) return fail("too many faults");
             run.spec.script.push_back(f);
         } else {

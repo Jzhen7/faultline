@@ -6,7 +6,7 @@
 // Everything that determines a run: code version, config, seed and fault script.
 namespace faultline {
 
-inline constexpr const char* kVersion = "m2";
+inline constexpr const char* kVersion = "m3";
 
 struct SimConfig {
     uint32_t nodes = 3;
@@ -21,17 +21,31 @@ struct SimConfig {
     uint64_t heartbeat = 50'000;
     uint64_t election_min = 150'000;
     uint64_t election_max = 300'000;
-    // After the run every fault is healed, and a leader must emerge within this time.
+    uint32_t max_batch = 64;  // Most log entries in one message.
+    uint32_t clients = 0;
+    uint32_t keys = 3;
+    uint64_t think_max = 50'000;         // Longest pause between a client's operations.
+    uint64_t retry_after = 300'000;      // A client asks again after this long without an answer.
+    uint64_t give_up_after = 1'500'000;  // Then the outcome is unknown, and the client moves on.
+    // After the run every fault is healed, and the cluster must accept a new write in this time.
     uint64_t liveness_limit = 5'000'000;
     bool operator==(const SimConfig&) const = default;
 };
 
-enum class FaultKind : uint8_t { Crash, Restart };
+enum class FaultKind : uint8_t {
+    Crash,
+    Restart,
+    Pause,  // The process stops running but loses nothing.
+    Resume,
+    Cut,  // Messages from `node` to `peer` are lost. The other direction still works.
+    Join,
+};
 
 struct Fault {
     uint64_t at = 0;
     FaultKind kind = FaultKind::Crash;
     uint32_t node = 0;
+    uint32_t peer = 0;  // Cut and Join only.
     bool operator==(const Fault&) const = default;
 };
 
@@ -43,6 +57,7 @@ struct RunSpec {
 };
 
 const char* name(FaultKind kind);
+bool has_peer(FaultKind kind);
 
 // Picks a calm, rough or brutal configuration and writes out its fault script in full.
 RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration);

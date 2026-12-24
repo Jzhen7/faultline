@@ -102,6 +102,12 @@ int report(const RunSpec& spec, bool trace) {
     std::printf("hash %016llx  events %llu  elections %llu  crashes %llu  simulated %lluus\n",
                 ull(r.hash), ull(r.stats.events), ull(r.stats.elections), ull(r.stats.crashes),
                 ull(r.stats.sim_time));
+    std::printf("client operations: %llu answered, %llu unknown\n", ull(r.stats.operations),
+                ull(r.stats.unknown));
+    if (r.inconclusive) {
+        std::puts("INCONCLUSIVE: ran out of budget checking the client history");
+        return 1;
+    }
     if (!r.violation) {
         std::puts("PASS");
         return 0;
@@ -123,6 +129,7 @@ int fuzz(const Options& options) {
     std::mutex mutex;
     Stats total;
     uint64_t failures = 0;
+    uint64_t inconclusive = 0;
     const auto worker = [&] {
         Stats mine;
         for (uint64_t i = next++; i < runs; i = next++) {
@@ -131,7 +138,14 @@ int fuzz(const Options& options) {
             mine.events += r.stats.events;
             mine.elections += r.stats.elections;
             mine.crashes += r.stats.crashes;
+            mine.operations += r.stats.operations;
+            mine.unknown += r.stats.unknown;
             mine.sim_time += r.stats.sim_time;
+            if (r.inconclusive) {
+                const std::lock_guard lock(mutex);
+                ++inconclusive;
+                std::printf("INCONCLUSIVE seed %llu\n", ull(spec.seed));
+            }
             if (!r.violation) continue;
             const std::lock_guard lock(mutex);
             if (++failures > 10) continue;
@@ -145,6 +159,8 @@ int fuzz(const Options& options) {
         total.events += mine.events;
         total.elections += mine.elections;
         total.crashes += mine.crashes;
+        total.operations += mine.operations;
+        total.unknown += mine.unknown;
         total.sim_time += mine.sim_time;
     };
     std::vector<std::thread> threads;
@@ -155,11 +171,12 @@ int fuzz(const Options& options) {
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - began);
     std::printf(
-        "%llu runs, %llu failed. %llu events, %llu elections, %llu crashes, %llu simulated "
-        "seconds, %lld ms real time\n",
-        ull(runs), ull(failures), ull(total.events), ull(total.elections), ull(total.crashes),
+        "%llu runs, %llu failed, %llu inconclusive. %llu events, %llu elections, %llu crashes, "
+        "%llu operations answered, %llu unknown, %llu simulated seconds, %lld ms real time\n",
+        ull(runs), ull(failures), ull(inconclusive), ull(total.events), ull(total.elections),
+        ull(total.crashes), ull(total.operations), ull(total.unknown),
         ull(total.sim_time / 1'000'000), static_cast<long long>(took.count()));
-    return failures == 0 ? 0 : 1;
+    return failures + inconclusive == 0 ? 0 : 1;
 }
 
 int shrink_file(const std::string& path) {
