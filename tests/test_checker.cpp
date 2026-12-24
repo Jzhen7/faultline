@@ -114,9 +114,74 @@ void linearizability() {
     CHECK(check({done(1, 2, put("a"), {}), other}) == Linearizable);
 }
 
+// Tries every order, with no cleverness at all.
+bool brute_force(const std::vector<Operation>& h, std::vector<bool>& used,
+                 const MaybeValue& value) {
+    bool all_known_used = true;
+    for (size_t i = 0; i < h.size(); ++i) all_known_used &= used[i] || !h[i].finished;
+    if (all_known_used) return true;
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (used[i]) continue;
+        bool allowed = true;
+        for (size_t j = 0; j < h.size(); ++j) {
+            if (!used[j] && h[j].finished && *h[j].finished < h[i].started) allowed = false;
+        }
+        MaybeValue next = value;
+        const Result result = apply_op(h[i].op, next);
+        if (!allowed || (h[i].finished && result != h[i].result)) continue;
+        used[i] = true;
+        const bool works = brute_force(h, used, next);
+        used[i] = false;
+        if (works) return true;
+    }
+    return false;
+}
+
+void agrees_with_brute_force() {
+    Rng rng(5);
+    int good = 0;
+    int bad = 0;
+    for (int round = 0; round < 20'000; ++round) {
+        std::vector<Operation> h;
+        std::set<uint64_t> moments;
+        const uint64_t count = rng.range(1, 6);
+        while (moments.size() < 2 * count) moments.insert(rng.range(1, 1'000));
+        std::vector<uint64_t> at(moments.begin(), moments.end());
+        for (size_t i = at.size() - 1; i > 0; --i) {
+            std::swap(at[i], at[static_cast<size_t>(rng.range(0, i))]);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto value = [&] { return std::string(1, "ab"[rng.range(0, 1)]); };
+            Operation o;
+            o.op.key = "k";
+            o.op.type = static_cast<OpType>(rng.range(0, 3));
+            if (o.op.type == OpType::Put || o.op.type == OpType::CompareAndSwap) {
+                o.op.value = value();
+            }
+            if (o.op.type == OpType::CompareAndSwap && rng.chance(700'000)) o.op.expected = value();
+            o.started = std::min(at[2 * i], at[2 * i + 1]);
+            if (rng.chance(700'000)) {
+                o.finished = std::max(at[2 * i], at[2 * i + 1]);
+                if (o.op.type == OpType::Get && rng.chance(700'000)) o.result.value = value();
+                if (o.op.type == OpType::Delete || o.op.type == OpType::CompareAndSwap) {
+                    o.result.ok = rng.chance(500'000);
+                }
+            }
+            h.push_back(o);
+        }
+        std::vector<bool> used(h.size(), false);
+        const bool expected = brute_force(h, used, {});
+        CHECK(check_linearizable(h, 1'000'000).verdict ==
+              (expected ? Verdict::Linearizable : Verdict::NotLinearizable));
+        ++(expected ? good : bad);
+    }
+    CHECK(good > 2'000 && bad > 2'000);
+}
+
 }  // namespace
 
 int main() {
+    agrees_with_brute_force();
     term_rules();
     log_rules();
     linearizability();

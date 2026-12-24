@@ -31,6 +31,7 @@ const char* kind_name(MsgType type) {
     switch (type) {
         case MsgType::Append:
         case MsgType::AppendReply:
+        case MsgType::InstallSnapshot:
             return "heartbeat";
         default:
             return "vote";

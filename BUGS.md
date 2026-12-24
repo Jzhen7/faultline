@@ -14,16 +14,21 @@ Unit tests also found that a duplicated refusal made the leader resend its entri
 position after a refusal, and ignores refusals of any other.
 
 ## Deliberate bugs
-Compiled into separate test binaries, to prove that the simulator can find them. "Caught" is how
-many of the first 12,000 three-node seeds fail.
+Compiled into separate test binaries, to prove that the simulator can find them. "Caught" is how many
+of the first 12,000 three-node seeds fail in milestone 4.
 
-| # | Bug | Caught by | Caught |
+| # | Bug | Mostly caught by | Caught |
 |---|---|---|---|
-| 1 | Acknowledge before syncing to disk | Leader completeness | 368 |
-| 2 | Forget the vote after a restart | One leader per term | 2 |
-| 3 | Commit an older-term entry by counting replicas | Leader completeness | 47 |
-| 4 | Serve reads without confirming leadership | Linearizability | 10 |
-| 5 | Skip duplicate-request detection | Linearizability | 4,698 |
+| 1 | Acknowledge before syncing to disk | Leader completeness | 650 |
+| 2 | Forget the vote after a restart | One leader per term | 64 |
+| 3 | Commit an older-term entry by counting replicas | Leader completeness | 17 |
+| 4 | Serve reads without confirming leadership | Linearizability | 8 |
+| 5 | Skip duplicate-request detection | Linearizability | 4,427 |
+| 6 | Truncate a corrupted log instead of quarantining | Leader completeness | 201 |
+| 7 | Leave the client table out of snapshots | Same state at the same entry | 151 |
 
-Bug 3 first survived 20,000 runs. The simulator got a new kind of run that isolates one node after
-another while logs catch up slowly, and that finds it. Bugs 6 and 7 need milestone 4.
+Twice a deliberate bug survived, and the simulator had to improve:
+- Bug 3 survived 20,000 runs. "Musical chairs" runs now isolate one node after another while logs catch
+  up slowly.
+- Bug 2 survived 12,000 runs once saving a vote took three disk syncs. "Election storm" runs now use
+  near-identical timeouts, a fast disk and constant split-second restarts.

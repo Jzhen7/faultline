@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "storage/bytes.h"
+
 namespace faultline {
 
 Result apply_op(const Op& op, std::optional<std::string>& value) {
@@ -48,47 +50,6 @@ Result KvStore::get(const std::string& key) const {
     return {true, it->second};
 }
 
-namespace {
-
-void put_u64(std::string& out, uint64_t v) {
-    for (uint32_t i = 0; i < 8; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-}
-
-void put_string(std::string& out, const std::string& s) {
-    put_u64(out, s.size());
-    out += s;
-}
-
-struct Reader {
-    const std::string& bytes;
-    size_t at = 0;
-    bool ok = true;
-
-    uint64_t u64() {
-        if (bytes.size() - at < 8) {
-            ok = false;
-            return 0;
-        }
-        uint64_t v = 0;
-        for (uint32_t i = 0; i < 8; ++i) {
-            v |= static_cast<uint64_t>(static_cast<uint8_t>(bytes[at++])) << (8 * i);
-        }
-        return v;
-    }
-    std::string string() {
-        const uint64_t size = u64();
-        if (!ok || size > bytes.size() - at) {
-            ok = false;
-            return "";
-        }
-        std::string s = bytes.substr(at, static_cast<size_t>(size));
-        at += static_cast<size_t>(size);
-        return s;
-    }
-};
-
-}  // namespace
-
 std::string encode(const Request& request) {
     std::string out;
     put_u64(out, request.client);
@@ -102,7 +63,7 @@ std::string encode(const Request& request) {
 }
 
 std::optional<Request> decode(const std::string& bytes) {
-    Reader in{bytes};
+    ByteReader in(bytes);
     Request request;
     request.client = in.u64();
     request.number = in.u64();
@@ -114,8 +75,45 @@ std::optional<Request> decode(const std::string& bytes) {
     const uint64_t has_expected = in.u64();
     if (has_expected > 1) return std::nullopt;
     if (has_expected == 1) request.op.expected = in.string();
-    if (!in.ok || in.at != bytes.size()) return std::nullopt;
+    if (!in.ok() || !in.at_end()) return std::nullopt;
     return request;
+}
+
+std::string KvStore::serialize() const {
+    std::string out;
+    put_u64(out, data_.size());
+    for (const auto& [key, value] : data_) {
+        put_string(out, key);
+        put_string(out, value);
+    }
+#ifdef FAULTLINE_BUG_SNAPSHOT_NO_SESSIONS
+    put_u64(out, 0);
+#else
+    put_u64(out, sessions_.size());
+    for (const auto& [client, session] : sessions_) {
+        put_u64(out, client);
+        put_u64(out, session.number);
+        put_u64(out, session.result.ok ? 1 : 0);
+    }
+#endif
+    return out;
+}
+
+std::optional<KvStore> KvStore::deserialize(const std::string& bytes) {
+    ByteReader in(bytes);
+    KvStore kv;
+    for (uint64_t left = in.u64(); left > 0 && in.ok(); --left) {
+        std::string key = in.string();
+        kv.data_[std::move(key)] = in.string();
+    }
+    for (uint64_t left = in.u64(); left > 0 && in.ok(); --left) {
+        Session& session = kv.sessions_[in.u64()];
+        session.number = in.u64();
+        // Only writes go through sessions, and their results carry no value.
+        session.result.ok = in.u64() != 0;
+    }
+    if (!in.ok() || !in.at_end()) return std::nullopt;
+    return kv;
 }
 
 }  // namespace faultline

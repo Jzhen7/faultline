@@ -21,6 +21,7 @@ find_package(Threads REQUIRED)
 enable_testing()
 
 set(CORE src/raft/rng.cpp src/raft/raft.cpp src/kv/kv.cpp src/node/node.cpp
+         src/storage/disk.cpp src/storage/storage.cpp
          src/checker/invariants.cpp src/checker/linearizability.cpp
          src/sim/run_spec.cpp src/sim/sim.cpp src/sim/shrink.cpp)
 add_library(faultline_core STATIC ${CORE})
@@ -39,7 +40,7 @@ endif()
 add_executable(faultline-sim src/sim/main.cpp)
 target_link_libraries(faultline-sim PRIVATE faultline_core Threads::Threads)
 
-foreach(t raft kv node checker sim)
+foreach(t raft kv storage node checker sim)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE faultline_core)
   add_test(NAME ${t} COMMAND test_${t})
@@ -47,7 +48,8 @@ endforeach()
 
 # Deliberate bugs. Each is compiled into its own copy of the core, never into the real one.
 # The number is a seed at or just before the first one that catches the bug.
-foreach(pair ACK_BEFORE_SYNC:6 FORGET_VOTE:2872 COMMIT_OLD_TERM:453 STALE_READ:4741 NO_DEDUP:0)
+foreach(pair ACK_BEFORE_SYNC:11 FORGET_VOTE:264 COMMIT_OLD_TERM:91 STALE_READ:1319 NO_DEDUP:0
+        TRUNCATE_CORRUPT:63 SNAPSHOT_NO_SESSIONS:13)
   string(REPLACE ":" ";" pair ${pair})
   list(GET pair 0 bug)
   list(GET pair 1 seed)

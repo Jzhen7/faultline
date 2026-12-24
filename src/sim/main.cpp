@@ -138,6 +138,8 @@ int fuzz(const Options& options) {
             mine.events += r.stats.events;
             mine.elections += r.stats.elections;
             mine.crashes += r.stats.crashes;
+            mine.quarantined += r.stats.quarantined;
+            mine.snapshots += r.stats.snapshots;
             mine.operations += r.stats.operations;
             mine.unknown += r.stats.unknown;
             mine.sim_time += r.stats.sim_time;
@@ -159,6 +161,8 @@ int fuzz(const Options& options) {
         total.events += mine.events;
         total.elections += mine.elections;
         total.crashes += mine.crashes;
+        total.quarantined += mine.quarantined;
+        total.snapshots += mine.snapshots;
         total.operations += mine.operations;
         total.unknown += mine.unknown;
         total.sim_time += mine.sim_time;
@@ -172,10 +176,11 @@ int fuzz(const Options& options) {
         std::chrono::steady_clock::now() - began);
     std::printf(
         "%llu runs, %llu failed, %llu inconclusive. %llu events, %llu elections, %llu crashes, "
-        "%llu operations answered, %llu unknown, %llu simulated seconds, %lld ms real time\n",
+        "%llu quarantined, %llu snapshots, %llu operations answered, %llu unknown, %llu simulated "
+        "seconds, %lld ms real time\n",
         ull(runs), ull(failures), ull(inconclusive), ull(total.events), ull(total.elections),
-        ull(total.crashes), ull(total.operations), ull(total.unknown),
-        ull(total.sim_time / 1'000'000), static_cast<long long>(took.count()));
+        ull(total.crashes), ull(total.quarantined), ull(total.snapshots), ull(total.operations),
+        ull(total.unknown), ull(total.sim_time / 1'000'000), static_cast<long long>(took.count()));
     return failures + inconclusive == 0 ? 0 : 1;
 }
 

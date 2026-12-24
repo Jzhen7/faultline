@@ -13,7 +13,7 @@
 // Raft consensus as a pure state machine: no I/O, clock or threads.
 //
 // Elections use PreVote, and a leader steps down when it can no longer hear a majority. Reads use
-// ReadIndex. Snapshots arrive in milestone 4.
+// ReadIndex. A leader sends its snapshot to followers that need entries it no longer has.
 namespace faultline {
 
 using SimTime = uint64_t;  // Microseconds. Raft only ever sees its own node's local clock.
@@ -34,13 +34,22 @@ struct Entry {
     bool operator==(const Entry&) const = default;
 };
 
+// The state after applying everything up to `index`. It replaces those log entries.
+struct Snapshot {
+    Index index = 0;
+    Term term = 0;
+    std::string data;  // Opaque to Raft.
+    bool operator==(const Snapshot&) const = default;
+};
+
 enum class MsgType : uint8_t {
     PreVote,       // "Would you vote for me in `term`?" Changes no state on either side.
     PreVoteReply,  // Granted: `term` echoes the proposal. Refused: the replier's own term.
     Vote,
     VoteReply,
-    Append,  // Also the heartbeat, when it carries no entries.
-    AppendReply,
+    Append,       // Also the heartbeat, when it carries no entries.
+    AppendReply,  // Also answers InstallSnapshot.
+    InstallSnapshot,
 };
 
 struct Message {
@@ -48,11 +57,13 @@ struct Message {
     Term term = 0;
     bool granted = false;  // Replies: vote granted, or entries accepted.
     // Vote, PreVote: the candidate's last entry. Append: the entry just before `entries`.
+    // InstallSnapshot: the last entry it covers.
     // AppendReply: `index` is the last matching entry if accepted, or the refused position.
     Index index = 0;
     Term log_term = 0;
     std::vector<Entry> entries = {};  // Append
     Index commit = 0;                 // Append: the leader's commit index.
+    std::string data = {};            // InstallSnapshot
     uint64_t read_round = 0;  // Append, echoed in AppendReply: confirms leadership for reads.
     // Refused AppendReply: the conflicting term (0 if the log is too short) and where it starts.
     Term conflict_term = 0;
@@ -71,6 +82,8 @@ enum class Role : uint8_t { Follower, PreCandidate, Candidate, Leader };
 // One atomic change to durable state.
 struct DurableWrite {
     HardState hard;
+    // Replaces everything up to its index. `entries` then holds the whole rest of the log.
+    std::optional<Snapshot> snapshot = {};
     Index first = 0;  // Replace the log from here on with `entries`. 0 leaves the log alone.
     std::vector<Entry> entries = {};
     bool operator==(const DurableWrite&) const = default;
@@ -81,9 +94,17 @@ struct DurableWrite {
 
 struct Ready {
     std::optional<DurableWrite> write;  // Must be durable before `messages` are sent.
+    bool hard_state_changed = false;
     std::vector<Envelope> messages;
+    bool installed = false;              // A leader's snapshot replaced the state machine.
     std::vector<uint64_t> reads;         // May be served once everything committed is applied.
     std::vector<uint64_t> failed_reads;  // Leadership was lost first.
+};
+
+// For the checker: what happened to the log since it last looked.
+struct LogChange {
+    Index first = 0;         // Entries from here on are new. 0: none.
+    bool installed = false;  // A leader's snapshot replaced everything before them.
 };
 
 struct RaftConfig {
@@ -98,12 +119,15 @@ struct RaftConfig {
 class Raft {
   public:
     // Starts, or restarts, from whatever was durable.
-    Raft(RaftConfig cfg, HardState hard, std::vector<Entry> log, const Rng& rng, SimTime now);
+    Raft(RaftConfig cfg, HardState hard, std::vector<Entry> log, const Rng& rng, SimTime now,
+         Snapshot snapshot = {});
 
     Ready tick(SimTime now);
     Ready receive(SimTime now, NodeId from, const Message& msg);
     // The `count` oldest outstanding writes are durable. Writes complete in order.
     Ready persisted(uint64_t count = 1);
+    // Drops the log up to `index`, which must be committed. `data` is the state at that point.
+    Ready compact(Index index, std::string data);
     // Leader only.
     Ready propose(std::string command);
     Ready read(SimTime now, uint64_t id);
@@ -116,11 +140,14 @@ class Raft {
     Term term() const { return hard_.term; }
     std::optional<NodeId> leader() const { return leader_; }
     Index commit() const { return commit_; }
-    Index last_index() const { return log_.size(); }
-    const Entry& entry(Index index) const { return log_.at(static_cast<size_t>(index - 1)); }
+    Index last_index() const { return snapshot_.index + log_.size(); }
+    // The entry must be newer than the snapshot.
+    const Entry& entry(Index index) const {
+        return log_.at(static_cast<size_t>(index - snapshot_.index - 1));
+    }
+    const Snapshot& snapshot() const { return snapshot_; }
 
-    // For the checker: the first log position changed since the last call, or 0.
-    Index take_log_changes() { return std::exchange(unchecked_from_, 0); }
+    LogChange take_log_change() { return std::exchange(unchecked_, {}); }
 
   private:
     struct Peer {
@@ -141,6 +168,9 @@ class Raft {
 
     void on_message(SimTime now, NodeId from, const Message& msg);
     void on_append(SimTime now, NodeId from, const Message& msg);
+    void accept_entries(const Message& msg, Message& reply);
+    void install(const Message& msg);
+    void drop_until(Index index);
     void on_append_reply(NodeId from, const Message& msg);
     void observe_term(SimTime now, Term term);
     void step_down(SimTime now);
@@ -155,7 +185,10 @@ class Raft {
     void advance_commit();
     void start_read(uint64_t id);
     void confirm_reads();
-    Term term_at(Index index) const { return index == 0 ? 0 : entry(index).term; }
+    // Works from the snapshot's index on.
+    Term term_at(Index index) const {
+        return index == snapshot_.index ? snapshot_.term : entry(index).term;
+    }
     bool up_to_date(const Message& msg) const;
     bool is_majority(size_t count) const { return count * 2 > cfg_.members.size(); }
     Ready finish(const HardState& before);
@@ -163,7 +196,8 @@ class Raft {
     RaftConfig cfg_;
     Rng rng_;
     HardState hard_;
-    std::vector<Entry> log_;
+    Snapshot snapshot_;
+    std::vector<Entry> log_;  // What follows the snapshot.
     Index commit_ = 0;
     Role role_ = Role::Follower;
     std::optional<NodeId> leader_;
@@ -184,7 +218,8 @@ class Raft {
 
     // Collected during one call, and handed over by finish().
     Index changed_from_ = 0;
-    Index unchecked_from_ = 0;
+    bool snapshot_changed_ = false;
+    LogChange unchecked_;
     Ready out_;
 };
 

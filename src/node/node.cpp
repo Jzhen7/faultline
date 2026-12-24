@@ -6,22 +6,42 @@
 
 namespace faultline {
 
-static HardState recover(HardState hard) {
+static HardState recovered_state(HardState hard) {
 #ifdef FAULTLINE_BUG_FORGET_VOTE
     hard.voted_for.reset();
 #endif
     return hard;
 }
 
-void DurableState::apply(const DurableWrite& write) {
-    hard = write.hard;
-    if (write.first == 0) return;
-    log.resize(static_cast<size_t>(write.first - 1));
-    log.insert(log.end(), write.entries.begin(), write.entries.end());
+static KvStore load(const std::string& snapshot) {
+    std::optional<KvStore> kv = KvStore::deserialize(snapshot);
+    if (!kv) throw std::logic_error("snapshot cannot be decoded");
+    return std::move(*kv);
 }
 
-Node::Node(RaftConfig cfg, DurableState durable, const Rng& rng, SimTime now)
-    : raft_(std::move(cfg), recover(durable.hard), std::move(durable.log), rng, now) {}
+Node::Node(NodeConfig cfg, Recovered recovered, const Rng& rng, SimTime now)
+    : snapshot_every_(cfg.snapshot_every),
+      raft_(std::move(cfg.raft), recovered_state(recovered.hard), std::move(recovered.log), rng,
+            now, std::move(recovered.snapshot)),
+      storage_(recovered.superblock),
+      repair_(std::move(recovered.repair)) {
+    if (!recovered.damage.empty()) throw std::logic_error("a damaged node must not run");
+    if (raft_.snapshot().index > 0) kv_ = load(raft_.snapshot().data);
+    applied_ = raft_.snapshot().index;
+    durable_term_ = raft_.term();
+}
+
+std::vector<Output> Node::start() {
+    std::vector<Output> out;
+    if (repair_) {
+        // Everything this node might say depends on state that only one copy may hold so far.
+        saving_ = Batch{{}, 0, true};
+        out.emplace_back(std::move(*repair_));
+        repair_.reset();
+    }
+    set_timer(out);
+    return out;
+}
 
 std::vector<Output> Node::step(SimTime now, const Input& input) {
     std::vector<Output> out;
@@ -32,21 +52,38 @@ std::vector<Output> Node::step(SimTime now, const Input& input) {
         handle(raft_.receive(now, received->from, received->msg), out);
     } else if (const auto* request = std::get_if<Request>(&input)) {
         on_request(now, *request, out);
-    } else if (const auto* done = std::get_if<DiskComplete>(&input)) {
-        last_durable_ = std::max(last_durable_, done->op);
-        while (!held_.empty() && held_.front().needs <= last_durable_) {
-            out.emplace_back(std::move(held_.front().envelope));
-            held_.pop_front();
-        }
-        handle(raft_.persisted(std::exchange(in_flight_size_, 0)), out);
-        write_batch(out);
+    } else {
+        on_disk_complete(out);
     }
-    const SimTime deadline = raft_.deadline();
-    if (timer_ != deadline) {
-        timer_ = deadline;
-        out.emplace_back(SetTimer{deadline});
-    }
+    set_timer(out);
     return out;
+}
+
+void Node::set_timer(std::vector<Output>& out) {
+    const SimTime deadline = raft_.deadline();
+    if (timer_ == deadline) return;
+    timer_ = deadline;
+    out.emplace_back(SetTimer{deadline});
+}
+
+void Node::on_disk_complete(std::vector<Output>& out) {
+    if (!saving_) throw std::logic_error("no disk operation is outstanding");
+    if (std::optional<DiskOp> op = storage_.completed()) {
+        out.emplace_back(std::move(*op));
+        return;
+    }
+    ++saved_;
+    const uint64_t raft_writes = saving_->raft_writes;
+    durable_term_ = std::max(durable_term_, saving_->write.hard.term);
+    saving_.reset();
+    std::erase_if(held_, [&](Held& held) {
+        if (held.batch > saved_) return false;
+        out.emplace_back(std::move(held.envelope));
+        return true;
+    });
+    handle(raft_.persisted(raft_writes), out);
+    maybe_snapshot(out);
+    write_batch(out);
 }
 
 void Node::on_request(SimTime now, const Request& request, std::vector<Output>& out) {
@@ -65,26 +102,23 @@ void Node::on_request(SimTime now, const Request& request, std::vector<Output>& 
 
 void Node::handle(Ready ready, std::vector<Output>& out) {
     if (ready.write) {
-        ++batch_size_;
-        if (batch_) {
-            batch_->merge(std::move(*ready.write));
-        } else {
-            batch_ = std::move(ready.write);
-        }
+        if (!next_) next_ = Batch{};
+        next_->hard_state |= ready.hard_state_changed;
+        ++next_->raft_writes;
+        next_->write.merge(std::move(*ready.write));
         write_batch(out);
     }
-    // Conservative: wait for everything issued so far, not only what this message needs.
-#ifdef FAULTLINE_BUG_ACK_BEFORE_SYNC
-    const DiskOpId needs = 0;
-#else
-    const DiskOpId needs = batch_ ? last_issued_ + 1 : last_issued_;
-#endif
     for (Envelope& envelope : ready.messages) {
-        if (needs <= last_durable_) {
+        const uint64_t batch = batch_needed(envelope.msg);
+        if (batch <= saved_) {
             out.emplace_back(std::move(envelope));
         } else {
-            held_.push_back({needs, std::move(envelope)});
+            held_.push_back({batch, std::move(envelope)});
         }
+    }
+    if (ready.installed) {
+        kv_ = load(raft_.snapshot().data);
+        applied_ = raft_.snapshot().index;
     }
     apply_committed(out);
     for (uint64_t id : ready.reads) {
@@ -98,11 +132,31 @@ void Node::handle(Ready ready, std::vector<Output>& out) {
     }
 }
 
+// The number of the last batch this message depends on.
+uint64_t Node::batch_needed(const Message& msg) const {
+#ifdef FAULTLINE_BUG_ACK_BEFORE_SYNC
+    if (msg.type == MsgType::AppendReply || msg.type == MsgType::VoteReply) return 0;
+#endif
+    // A leader's term and vote were durable before it could win. Its followers may save an entry
+    // before it does, because it counts itself only once its own copy is durable.
+    if (msg.type == MsgType::Append || msg.type == MsgType::InstallSnapshot) return 0;
+    const auto matters = [&](const std::optional<Batch>& batch) {
+        if (!batch) return false;
+        if (batch->hard_state) return true;
+        // Accepting entries up to `index` promises that they are durable.
+        const bool promises_log = msg.type == MsgType::AppendReply && msg.granted;
+        return promises_log && batch->write.first != 0 &&
+               (batch->write.snapshot || batch->write.first <= msg.index);
+    };
+    if (matters(next_)) return saved_ + 2;
+    if (matters(saving_)) return saved_ + 1;
+    return 0;
+}
+
 void Node::write_batch(std::vector<Output>& out) {
-    if (!batch_ || last_issued_ != last_durable_) return;
-    out.emplace_back(Persist{++last_issued_, std::move(*batch_)});
-    batch_.reset();
-    in_flight_size_ = std::exchange(batch_size_, 0);
+    if (!next_ || saving_) return;
+    out.emplace_back(storage_.begin(next_->write));
+    saving_ = std::exchange(next_, std::nullopt);
 }
 
 void Node::apply_committed(std::vector<Output>& out) {
@@ -118,6 +172,11 @@ void Node::apply_committed(std::vector<Output>& out) {
             waiting_.erase(it);
         }
     }
+}
+
+void Node::maybe_snapshot(std::vector<Output>& out) {
+    if (snapshot_every_ == 0 || applied_ < raft_.snapshot().index + snapshot_every_) return;
+    handle(raft_.compact(applied_, kv_.serialize()), out);
 }
 
 Reply Node::redirect(const Request& request) const {

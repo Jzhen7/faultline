@@ -43,6 +43,10 @@ class KvStore {
     std::optional<Result> apply(const Request& request);
     Result get(const std::string& key) const;
 
+    // The whole state, including client sessions: without them a retry could apply twice.
+    std::string serialize() const;
+    static std::optional<KvStore> deserialize(const std::string& bytes);
+
   private:
     struct Session {
         uint64_t number = 0;

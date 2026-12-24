@@ -6,8 +6,14 @@
 
 namespace faultline {
 
-Raft::Raft(RaftConfig cfg, HardState hard, std::vector<Entry> log, const Rng& rng, SimTime now)
-    : cfg_(std::move(cfg)), rng_(rng), hard_(hard), log_(std::move(log)) {
+Raft::Raft(RaftConfig cfg, HardState hard, std::vector<Entry> log, const Rng& rng, SimTime now,
+           Snapshot snapshot)
+    : cfg_(std::move(cfg)),
+      rng_(rng),
+      hard_(hard),
+      snapshot_(std::move(snapshot)),
+      log_(std::move(log)),
+      commit_(snapshot_.index) {
     assert(cfg_.members.contains(cfg_.id));
     assert(0 < cfg_.election_min && cfg_.election_min <= cfg_.election_max);
     assert(cfg_.max_batch > 0);
@@ -48,6 +54,10 @@ Ready Raft::receive(SimTime now, NodeId from, const Message& msg) {
 
 void DurableWrite::merge(DurableWrite later) {
     hard = later.hard;
+    if (later.snapshot) {
+        *this = std::move(later);
+        return;
+    }
     if (later.first == 0) return;
     if (first == 0 || later.first <= first) {
         first = later.first;
@@ -129,6 +139,7 @@ void Raft::on_message(SimTime now, NodeId from, const Message& msg) {
             }
             break;
         case MsgType::Append:
+        case MsgType::InstallSnapshot:
             observe_term(now, msg.term);
             on_append(now, from, msg);
             break;
@@ -159,34 +170,73 @@ void Raft::on_append(SimTime now, NodeId from, const Message& msg) {
     last_leader_contact_ = now;
     reset_election_timer(now);
 
+    if (msg.type == MsgType::InstallSnapshot) {
+        // Up to our commit index we already have what it covers.
+        if (msg.index > commit_) install(msg);
+        reply.granted = true;
+    } else {
+        accept_entries(msg, reply);
+    }
+    out_.messages.push_back({from, std::move(reply)});
+}
+
+void Raft::accept_entries(const Message& msg, Message& reply) {
     if (msg.index > last_index()) {
         reply.conflict_index = last_index() + 1;
-    } else if (term_at(msg.index) != msg.log_term) {
+        return;
+    }
+    // Whatever the snapshot covers is committed, so it matches.
+    if (msg.index >= snapshot_.index && term_at(msg.index) != msg.log_term) {
         // Let the leader skip the whole conflicting term at once.
         reply.conflict_term = term_at(msg.index);
         reply.conflict_index = msg.index;
-        while (reply.conflict_index > 1 &&
+        while (reply.conflict_index > snapshot_.index + 1 &&
                term_at(reply.conflict_index - 1) == reply.conflict_term) {
             --reply.conflict_index;
         }
-    } else {
-        Index at = msg.index;
-        for (const Entry& e : msg.entries) {
-            ++at;
-            // An old, reordered request must not remove entries that already match.
-            if (at <= last_index() && term_at(at) == e.term) continue;
-            if (at <= last_index()) {
-                assert(at > commit_);
-                log_.resize(static_cast<size_t>(at - 1));
-                durable_ = std::min(durable_, at - 1);
-            }
-            append(e);
-        }
-        commit_ = std::max(commit_, std::min(msg.commit, at));
-        reply.granted = true;
-        reply.index = at;
+        return;
     }
-    out_.messages.push_back({from, std::move(reply)});
+    Index at = msg.index;
+    for (const Entry& e : msg.entries) {
+        ++at;
+        // An old, reordered request must not remove entries that already match.
+        if (at <= snapshot_.index || (at <= last_index() && term_at(at) == e.term)) continue;
+        if (at <= last_index()) {
+            assert(at > commit_);
+            log_.resize(static_cast<size_t>(at - snapshot_.index - 1));
+            durable_ = std::min(durable_, at - 1);
+        }
+        append(e);
+    }
+    commit_ = std::max(commit_, std::min(msg.commit, at));
+    reply.granted = true;
+    reply.index = at;
+}
+
+void Raft::install(const Message& msg) {
+    if (msg.index <= last_index() && term_at(msg.index) == msg.log_term) {
+        drop_until(msg.index);
+    } else {
+        log_.clear();
+        durable_ = 0;
+    }
+    snapshot_ = {msg.index, msg.log_term, msg.data};
+    commit_ = msg.index;
+    snapshot_changed_ = true;
+    out_.installed = true;
+}
+
+void Raft::drop_until(Index index) {
+    log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(index - snapshot_.index));
+}
+
+Ready Raft::compact(Index index, std::string data) {
+    assert(snapshot_.index < index && index <= commit_);
+    const Term term = term_at(index);
+    drop_until(index);
+    snapshot_ = {index, term, std::move(data)};
+    snapshot_changed_ = true;
+    return finish(hard_);
 }
 
 void Raft::on_append_reply(NodeId from, const Message& msg) {
@@ -209,8 +259,8 @@ void Raft::on_append_reply(NodeId from, const Message& msg) {
     if (msg.conflict_term != 0) {
         // If we have that term too, only what follows our last entry of it can differ.
         Index at = std::min(msg.index, last_index());
-        while (at > 0 && term_at(at) > msg.conflict_term) --at;
-        if (term_at(at) == msg.conflict_term) next = at + 1;
+        while (at > snapshot_.index && term_at(at) > msg.conflict_term) --at;
+        if (at >= snapshot_.index && term_at(at) == msg.conflict_term) next = at + 1;
     }
     peer.next = std::max(std::min(next, msg.index), peer.match + 1);
     peer.probing = true;
@@ -280,6 +330,16 @@ void Raft::append(Entry entry) {
 void Raft::send_append(NodeId to) {
     Peer& peer = peers_.at(to);
     Message msg{MsgType::Append, hard_.term};
+    if (peer.next <= snapshot_.index) {
+        msg.type = MsgType::InstallSnapshot;
+        msg.index = snapshot_.index;
+        msg.log_term = snapshot_.term;
+        msg.data = snapshot_.data;
+        msg.read_round = read_round_;
+        if (!peer.probing) peer.next = snapshot_.index + 1;
+        out_.messages.push_back({to, std::move(msg)});
+        return;
+    }
     msg.index = peer.next - 1;
     msg.log_term = term_at(msg.index);
     msg.commit = commit_;
@@ -348,11 +408,19 @@ void Raft::confirm_reads() {
 
 Ready Raft::finish(const HardState& before) {
     Ready ready = std::exchange(out_, {});
-    const Index first = std::exchange(changed_from_, 0);
-    if (first != 0 && (unchecked_from_ == 0 || first < unchecked_from_)) unchecked_from_ = first;
+    Index first = std::exchange(changed_from_, 0);
+    const bool compacted = std::exchange(snapshot_changed_, false);
+    if (ready.installed) {
+        unchecked_ = {snapshot_.index + 1, true};
+    } else if (first != 0 && (unchecked_.first == 0 || first < unchecked_.first)) {
+        unchecked_.first = first;
+    }
+    ready.hard_state_changed = hard_ != before;
+    if (compacted) first = snapshot_.index + 1;
     if (hard_ != before || first != 0) {
         DurableWrite write;
         write.hard = hard_;
+        if (compacted) write.snapshot = snapshot_;
         write.first = first;
         for (Index i = first; first != 0 && i <= last_index(); ++i) {
             write.entries.push_back(entry(i));

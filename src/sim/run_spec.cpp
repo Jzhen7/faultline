@@ -34,6 +34,7 @@ constexpr std::array kFields = {
     Field{"election_min", nullptr, &SimConfig::election_min},
     Field{"election_max", nullptr, &SimConfig::election_max},
     Field{"max_batch", &SimConfig::max_batch, nullptr},
+    Field{"snapshot_every", &SimConfig::snapshot_every, nullptr},
     Field{"clients", &SimConfig::clients, nullptr},
     Field{"keys", &SimConfig::keys, nullptr},
     Field{"think_max", nullptr, &SimConfig::think_max},
@@ -66,7 +67,8 @@ bool set_field(SimConfig& config, const std::string& key, const std::string& wor
 
 }  // namespace
 
-constexpr std::array kFaultNames = {"crash", "restart", "pause", "resume", "cut", "join"};
+constexpr std::array kFaultNames = {"crash", "restart", "pause",   "resume",
+                                    "cut",   "join",    "corrupt", "wipe"};
 
 const char* name(FaultKind kind) { return kFaultNames.at(static_cast<size_t>(kind)); }
 
@@ -97,7 +99,8 @@ RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration) {
     c.duration = duration;
     Rng rng = Rng::stream(seed, {1});
 
-    const uint64_t mood = rng.range(0, 3);  // 0 calm, 1 rough, 2 brutal, 3 musical chairs
+    const uint64_t mood = rng.range(0, 4);
+    // 0 calm, 1 rough, 2 brutal, 3 musical chairs, 4 election storm
     if (mood > 0) {
         c.loss_ppm = static_cast<uint32_t>(rng.range(0, mood == 1 ? 20'000 : 250'000));
         c.duplicate_ppm = static_cast<uint32_t>(rng.range(0, mood == 1 ? 20'000 : 250'000));
@@ -134,10 +137,25 @@ RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration) {
         }
     }
 
+    if (mood == 4) {
+        // Nodes compete for the same term, and restart in the middle of voting.
+        c.election_max = c.election_min + rng.range(1'000, 10'000);
+        c.disk_max = rng.range(200, 1'000);
+        c.loss_ppm = 0;
+        const uint64_t gap = rng.range(20'000, 200'000);
+        for (uint64_t at = rng.range(1, gap); at < duration; at += rng.range(1'000, gap)) {
+            const auto node = static_cast<uint32_t>(rng.range(0, nodes - 1));
+            const uint64_t until = std::min(at + rng.range(1, 3'000), duration);
+            spec.script.push_back({at, FaultKind::Crash, node});
+            spec.script.push_back({until, FaultKind::Restart, node});
+            if (spec.script.size() + 40 > kMaxFaults) break;
+        }
+    }
+
     const uint64_t gap_max = mood == 0 ? duration : mood == 1 ? 2'000'000 : 400'000;
     const uint64_t length_max = mood == 2 ? 600'000 : 2'000'000;
     uint64_t now = 0;
-    while (mood != 3) {
+    while (mood < 3) {
         now += rng.range(1'000, std::max<uint64_t>(gap_max, 1'000));
         if (now >= duration || spec.script.size() + 40 > kMaxFaults) break;
         const auto node = static_cast<uint32_t>(rng.range(0, nodes - 1));
@@ -156,6 +174,29 @@ RunSpec random_run(uint64_t seed, uint32_t nodes, uint64_t duration) {
         } else {
             const uint64_t side = rng.range(1, (uint64_t{1} << nodes) - 2);
             add_partition(spec, now, until, side, rng.chance(300'000));
+        }
+    }
+    if (rng.chance(700'000)) c.snapshot_every = static_cast<uint32_t>(rng.range(1, 150));
+    if (mood > 0 && rng.chance(600'000)) {
+        // Damage any disks of a minority, as often as we like: that is within the guarantee.
+        std::vector<uint32_t> victims;
+        while (victims.size() < nodes / 2) {
+            const auto node = static_cast<uint32_t>(rng.range(0, nodes - 1));
+            if (std::find(victims.begin(), victims.end(), node) == victims.end()) {
+                victims.push_back(node);
+            }
+        }
+        const uint64_t count = rng.range(1, 4);
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint32_t node = victims[static_cast<size_t>(rng.range(0, victims.size() - 1))];
+            const uint64_t at = rng.range(1, duration);
+            const FaultKind kind = rng.chance(750'000) ? FaultKind::Corrupt : FaultKind::Wipe;
+            spec.script.push_back({at, kind, node});
+            // Damage only shows at the next start.
+            const uint64_t crash_at = std::min(at + rng.range(0, 50'000), duration);
+            spec.script.push_back({crash_at, FaultKind::Crash, node});
+            spec.script.push_back(
+                {std::min(crash_at + rng.range(1, 300'000), duration), FaultKind::Restart, node});
         }
     }
     std::stable_sort(spec.script.begin(), spec.script.end(),

@@ -1,5 +1,4 @@
 #pragma once
-#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -18,9 +17,11 @@ namespace faultline {
 struct Stats {
     uint64_t events = 0;
     uint64_t crashes = 0;
-    uint64_t elections = 0;   // Terms that had a leader.
-    uint64_t operations = 0;  // Client operations that got an answer.
-    uint64_t unknown = 0;     // Client operations that did not.
+    uint64_t quarantined = 0;  // Nodes that refused to start on a damaged disk.
+    uint64_t snapshots = 0;    // Taken or received.
+    uint64_t elections = 0;    // Terms that had a leader.
+    uint64_t operations = 0;   // Client operations that got an answer.
+    uint64_t unknown = 0;      // Client operations that did not.
     uint64_t sim_time = 0;
 };
 
@@ -61,7 +62,8 @@ class Simulation {
     std::vector<InFlight> in_flight() const;
     const RunSpec& spec() const { return spec_; }
     uint64_t now() const { return now_; }
-    // Null while the node is down.
+    bool quarantined(NodeId id) const { return machines_.at(id).quarantined; }
+    // Null while the node is down or quarantined.
     const Raft* raft(NodeId id) const;
 
   private:
@@ -81,7 +83,7 @@ class Simulation {
         NodeId from = 0;       // Deliver
         Message msg = {};      // Deliver
         uint64_t sent = 0;     // Deliver. For display only.
-        uint64_t tag = 0;      // Timer and ClientWake: timer number. DiskDone: operation.
+        uint64_t tag = 0;      // Timer and ClientWake: timer number.
         uint32_t life = 0;     // Timer and DiskDone: ignored if the node restarted since.
         Request request = {};  // ClientRequest
         Reply reply = {};      // ClientReply
@@ -90,11 +92,12 @@ class Simulation {
     };
     struct Machine {
         std::optional<Node> node;  // Empty while crashed.
-        DurableState durable;
-        std::deque<Persist> writes;  // Issued but not yet confirmed.
+        MemDisk disk;
+        std::optional<DiskOp> writing;  // Issued but not yet confirmed.
+        bool quarantined = false;
+        Index snapshot_seen = 0;  // The newest snapshot shown to the checker.
         bool paused = false;
         std::vector<Event> backlog;  // What happened while paused.
-        uint64_t disk_free_at = 0;
         uint64_t timer = 0;
         uint32_t life = 0;
         // Local time = clock_start + real time * clock_rate / 1,000,000.
@@ -118,6 +121,8 @@ class Simulation {
     void dispatch(const Event& event);
     void dispatch_fault(const Event& event);
     void drive(NodeId id, const Input& input);
+    void carry_out(NodeId id, std::vector<Output> outputs);
+    void check_log(NodeId id);
     // Applies loss, duplication and delay.
     void transmit(const Event& event);
     void crash(NodeId id);

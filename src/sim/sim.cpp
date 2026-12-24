@@ -25,6 +25,8 @@ const char* name(MsgType type) {
             return "Append";
         case MsgType::AppendReply:
             return "AppendReply";
+        case MsgType::InstallSnapshot:
+            return "InstallSnapshot";
     }
     return "?";
 }
@@ -73,6 +75,7 @@ void add(TraceHash& hash, const Message& m) {
         hash.add(e.command);
     }
     hash.add(m.commit);
+    hash.add(m.data);
     hash.add(m.read_round);
     hash.add(m.conflict_term);
     hash.add(m.conflict_index);
@@ -93,6 +96,7 @@ Simulation::Simulation(RunSpec spec, bool keep_trace)
         m.clock_rate =
             clock_rng.range(kMillion - spec_.config.drift_ppm, kMillion + spec_.config.drift_ppm);
     }
+    for (Machine& m : machines_) m.disk.apply(format_disk());
     for (size_t i = 0; i < spec_.script.size(); ++i) schedule_fault(i);
     queue_.emplace(std::pair{spec_.config.duration, kHealSeq}, Event{});
     for (NodeId id = 0; id < spec_.config.nodes; ++id) start(id);
@@ -148,12 +152,11 @@ void Simulation::dispatch(const Event& event) {
             if (event.life == m.life && event.tag == m.timer) drive(event.node, Tick{});
             break;
         case EventKind::DiskDone:
-            if (event.life == m.life) {
-                assert(!m.writes.empty() && m.writes.front().op == event.tag);
-                m.durable.apply(m.writes.front().write);
-                m.writes.pop_front();
-                invariants_.persisted(event.node, m.durable.hard.term);
-                drive(event.node, DiskComplete{event.tag});
+            if (event.life == m.life && m.writing) {
+                m.disk.apply(*m.writing);
+                m.writing.reset();
+                drive(event.node, DiskComplete{});
+                invariants_.persisted(event.node, running(event.node).durable_term());
             }
             break;
         case EventKind::ClientRequest:
@@ -195,6 +198,15 @@ void Simulation::dispatch_fault(const Event& event) {
         case FaultKind::Join:
             cut_.erase({event.node, event.from});
             break;
+        case FaultKind::Corrupt: {
+            // Its own stream, so that removing other faults does not change the damage.
+            Rng rng = Rng::stream(spec_.seed, {7, event.node, now_});
+            m.disk.corrupt(rng);
+            break;
+        }
+        case FaultKind::Wipe:
+            m.disk.wipe();
+            break;
     }
 }
 
@@ -218,13 +230,32 @@ void Simulation::drive(NodeId id, const Input& input) {
     Machine& m = machines_[id];
     Node& node = running(id);
     std::vector<Output> outputs = node.step(local_time(m), input);
-    if (const Index first = node.take_log_changes(); first != 0) {
+    check_log(id);
+    carry_out(id, std::move(outputs));
+}
+
+// Tells the checker what the last step did to the node's log.
+void Simulation::check_log(NodeId id) {
+    Node& node = running(id);
+    const Raft& raft = node.raft();
+    const Snapshot& snapshot = raft.snapshot();
+    const LogChange change = node.take_log_change();
+    if (change.installed) check(invariants_.log_starts_after(id, snapshot.index, snapshot.term));
+    if (change.first != 0) {
         std::vector<Entry> entries;
-        for (Index i = first; i <= node.raft().last_index(); ++i) {
-            entries.push_back(node.raft().entry(i));
-        }
-        check(invariants_.log_changed(id, first, entries));
+        for (Index i = change.first; i <= raft.last_index(); ++i) entries.push_back(raft.entry(i));
+        check(invariants_.log_changed(id, change.first, entries));
     }
+    Index& seen = machines_[id].snapshot_seen;
+    if (snapshot.index > seen) {
+        seen = snapshot.index;
+        ++result_.stats.snapshots;
+        check(invariants_.snapshot(id, snapshot));
+    }
+}
+
+void Simulation::carry_out(NodeId id, std::vector<Output> outputs) {
+    Machine& m = machines_[id];
     for (Output& output : outputs) {
         Event e;
         if (auto* envelope = std::get_if<Envelope>(&output)) {
@@ -235,15 +266,14 @@ void Simulation::drive(NodeId id, const Input& input) {
             e.msg = std::move(envelope->msg);
             e.sent = now_;
             transmit(e);
-        } else if (auto* persist = std::get_if<Persist>(&output)) {
-            const uint64_t took = disk_rng_.range(spec_.config.disk_min, spec_.config.disk_max);
-            m.disk_free_at = std::max(m.disk_free_at, now_) + took;
+        } else if (auto* op = std::get_if<DiskOp>(&output)) {
+            assert(!m.writing);
+            m.writing = std::move(*op);
             e.kind = EventKind::DiskDone;
             e.node = id;
-            e.tag = persist->op;
             e.life = m.life;
-            m.writes.push_back(std::move(*persist));
-            schedule(m.disk_free_at, std::move(e));
+            schedule(now_ + disk_rng_.range(spec_.config.disk_min, spec_.config.disk_max),
+                     std::move(e));
         } else if (auto* reply = std::get_if<Reply>(&output)) {
             e.kind = EventKind::ClientReply;
             e.node = id;
@@ -277,27 +307,36 @@ void Simulation::crash(NodeId id) {
     m.paused = false;
     m.backlog.clear();
     ++result_.stats.crashes;
-    // Any number of the unconfirmed writes, oldest first, may have reached the disk.
-    const uint64_t kept = disk_rng_.range(0, m.writes.size());
-    for (size_t i = 0; i < kept; ++i) m.durable.apply(m.writes[i].write);
-    m.writes.clear();
+    // Whatever was being written may have arrived fully, partly or not at all.
+    if (m.writing) m.disk.apply_torn(*m.writing, disk_rng_);
+    m.writing.reset();
     invariants_.crashed(id);
 }
 
 void Simulation::start(NodeId id) {
     Machine& m = machines_[id];
+    if (m.quarantined) return;
     ++m.life;
-    m.disk_free_at = now_;
-    RaftConfig cfg;
-    cfg.id = id;
-    for (NodeId n = 0; n < spec_.config.nodes; ++n) cfg.members.insert(n);
-    cfg.heartbeat = spec_.config.heartbeat;
-    cfg.election_min = spec_.config.election_min;
-    cfg.election_max = spec_.config.election_max;
-    cfg.max_batch = spec_.config.max_batch;
-    check(invariants_.log_changed(id, 1, m.durable.log));
-    m.node.emplace(cfg, m.durable, Rng::stream(spec_.seed, {5, id, m.life}), local_time(m));
-    set_timer(id, m.node->raft().deadline());
+    Recovered recovered = recover(m.disk);
+    if (!recovered.damage.empty()) {
+        m.quarantined = true;
+        ++result_.stats.quarantined;
+        return;
+    }
+    NodeConfig cfg;
+    cfg.raft.id = id;
+    for (NodeId n = 0; n < spec_.config.nodes; ++n) cfg.raft.members.insert(n);
+    cfg.raft.heartbeat = spec_.config.heartbeat;
+    cfg.raft.election_min = spec_.config.election_min;
+    cfg.raft.election_max = spec_.config.election_max;
+    cfg.raft.max_batch = spec_.config.max_batch;
+    cfg.snapshot_every = spec_.config.snapshot_every;
+    check(invariants_.log_starts_after(id, recovered.snapshot.index, recovered.snapshot.term));
+    check(invariants_.log_changed(id, recovered.snapshot.index + 1, recovered.log));
+    m.snapshot_seen = 0;
+    m.node.emplace(std::move(cfg), std::move(recovered), Rng::stream(spec_.seed, {5, id, m.life}),
+                   local_time(m));
+    carry_out(id, m.node->start());
 }
 
 void Simulation::resume(NodeId id) {
@@ -413,13 +452,15 @@ void Simulation::client_sleep(uint32_t id, uint64_t delay) {
     schedule(now_ + delay, std::move(e));
 }
 
-// Every node is up and follows the same leader in the same term, and a new write got through.
+// Every node that is not quarantined is up and follows the same leader in the same term, and a new
+// write got through.
 bool Simulation::settled() const {
     if (!clients_.empty() && !wrote_after_healing_) return false;
     std::optional<NodeId> leader;
     std::optional<Term> term;
     bool leader_agrees = false;
     for (const Machine& m : machines_) {
+        if (m.quarantined) continue;
         if (!m.node) return false;
         const Raft& raft = m.node->raft();
         const std::optional<NodeId> follows = raft.leader();
@@ -545,7 +586,7 @@ std::string Simulation::describe(const Event& event) const {
             line = node + " timer";
             break;
         case EventKind::DiskDone:
-            line = node + " disk write " + text(event.tag) + " done";
+            line = node + " disk write done";
             break;
         case EventKind::ClientRequest:
             line = node + " <- " + text(event.request);
@@ -566,7 +607,7 @@ std::string Simulation::describe(const Event& event) const {
             return "HEAL everything";
     }
     const Raft* r = raft(event.node);
-    if (r == nullptr) return line + " => down";
+    if (r == nullptr) return line + (quarantined(event.node) ? " => QUARANTINED" : " => down");
     return line + " => " + name(r->role()) + ", term " + text(r->term()) + ", log " +
            text(r->last_index()) + ", commit " + text(r->commit()) +
            (machines_[event.node].paused ? ", paused" : "");

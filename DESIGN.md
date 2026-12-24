@@ -12,7 +12,7 @@ in the core. `SPEC.md` first called for Rust; it was changed before milestone 1 
 | `step` takes one `now`, but clocks drift | `now` is the node's local clock. The simulator converts, with integers |
 | "Term never goes backwards across a restart", but an unsynced term can be lost | The rule covers terms the disk had confirmed |
 | Run files | A strict line-based text format (`.run`), so the core needs no JSON parser |
-| A wiped disk looks like a new node (milestone 4) | Disks are formatted once at cluster creation. A blank disk at restart means quarantine |
+| A wiped disk looks like a new node | Disks are formatted once at cluster creation. A blank disk at restart means quarantine |
 | The demo needs a "buggy build", but bugs are compile-time (milestone 5) | A second WebAssembly binary |
 
 ## Consensus
@@ -38,14 +38,46 @@ in the core. `SPEC.md` first called for Rust; it was changed before milestone 1 
   leader for an old term after a newer one has already committed entries.
 - Linearizability is searched per key. Running out of budget is reported as inconclusive, which
   counts as a failure in `fuzz`.
+- An operation with an unknown outcome never has to have happened. So the search skips a state if it has
+  seen the same one with fewer of them, and never uses one that is overwritten unseen. A unit test
+  compares the result with brute force on 20,000 small histories.
+- Snapshots of the same position must be byte for byte the same on every node.
 
 ## Persistence
-Raft reports what must be durable; `Node` holds back every message until all changes made before it
-are confirmed. That is stricter than necessary, and simple. At most one write is in flight, and changes
-made meanwhile share the next one.
+**When messages wait.** Raft reports what must be durable, and `Node` holds a message back until the
+batches it depends on are saved. Votes and refusals wait for the term and vote. Accepting entries also
+waits for those entries. A leader's own messages do not wait: its term was durable before it could win,
+and it counts itself towards a majority only once its own copy is durable. One batch is saved at a time,
+and changes made meanwhile share the next one.
 
-Until milestone 4, a stand-in disk applies each write atomically. On a crash, any number of
-the unconfirmed writes, oldest first, may survive.
+**Files.** `super.a` and `super.b` are the superblock copies. `log.N` and `snapshot.N` are named by the
+superblock generation that created them. All integers are 64-bit little-endian.
+
+- Superblock: magic, generation, term, vote (node + 1, or 0), log file, durable log length, snapshot
+  file (or 0), snapshot index, term, size and CRC32C, then a CRC32C of all of it.
+- Log record: payload length, type, term, index, payload, CRC32C of all of it.
+
+**Saving a batch.** (1) Append records and sync. (2) Write superblock A and sync. (3) Write superblock B
+and sync. The batch is durable after step 3.
+
+**Truncation.** The log is append-only. A record for a position that is already filled replaces that
+entry and everything after it when the log is replayed. So replacing conflicting entries is an ordinary
+append, and no durable byte is overwritten. Space is reclaimed at the next snapshot.
+
+**Snapshots.** Step 1 writes the snapshot and a new log, holding only later entries, to new files. The
+superblock then switches both references together. The old files are removed with the next batch, when
+neither superblock copy refers to them. A crash can leave unused files behind; recovery removes them.
+
+**Recovery.** Use the valid superblock with the higher generation. Bytes past the durable length are
+ignored. Any damage before it, or in the snapshot, or in both superblocks, or a blank disk, means
+quarantine. Before the node says anything, it makes both superblock copies equal: until then, a single
+damaged copy could take back something it had promised.
+
+**Tests.** `test_storage` cuts every operation short at every byte, with every combination for operations
+that write two files, and damages every byte of every file.
+
+**Limit.** A running node does not notice damage to its disk. It keeps working correctly from memory, and
+refuses to start after its next crash. A snapshot rewrites everything, so it can repair such damage.
 
 ## Simulator
 - Events run in `(time, sequence number)` order.
@@ -53,8 +85,10 @@ the unconfirmed writes, oldest first, may survive.
   failure can be saved, replayed and shrunk like any other run.
 - Faults are numbered by their place in the script, below all other events. A fault injected by a
   click therefore gets the same place in the order when the saved script is replayed.
-- One run in four isolates nodes one after another and sends one or two entries at a time. Without
-  these runs, deliberate bug 3 survives.
+- There are five kinds of run: calm, rough, brutal, musical chairs and election storm. The last two
+  exist because deliberate bugs 3 and 2 survived without them (see BUGS.md).
+- Random runs damage disks only on a minority of nodes, chosen once per run.
+- Damage uses its own random stream for each fault, so shrinking the script does not change it.
 - The trace hash is 64-bit FNV-1a over each event and the resulting role and term. It detects
   divergence; it is not cryptographic.
 - `tests/golden_hashes.txt` pins 40 hashes, which must match on every platform and in

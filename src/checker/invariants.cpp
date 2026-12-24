@@ -19,6 +19,8 @@ const char* name(ViolationKind kind) {
             return "log-mismatch";
         case ViolationKind::CommittedChanged:
             return "committed-changed";
+        case ViolationKind::StateDiverged:
+            return "state-diverged";
         case ViolationKind::LeaderIncomplete:
             return "leader-incomplete";
         case ViolationKind::NotLinearizable:
@@ -34,13 +36,16 @@ static std::string text(uint64_t v) { return std::to_string(v); }
 std::optional<Violation> Invariants::log_changed(NodeId node, Index first,
                                                  const std::vector<Entry>& entries) {
     std::vector<uint64_t>& prefix = nodes_[node].prefix;
+    std::vector<Term>& terms = nodes_[node].terms;
     prefix.resize(static_cast<size_t>(first - 1));
+    terms.resize(prefix.size());
     for (const Entry& e : entries) {
         TraceHash hash;
         hash.add(prefix.empty() ? uint64_t{0} : prefix.back());
         hash.add(e.term);
         hash.add(e.command);
         prefix.push_back(hash.value());
+        terms.push_back(e.term);
         const Index index = prefix.size();
         const auto [it, added] = prefix_of_.try_emplace({index, e.term}, hash.value());
         if (!added && it->second != hash.value()) {
@@ -50,6 +55,33 @@ std::optional<Violation> Invariants::log_changed(NodeId node, Index first,
         }
     }
     return std::nullopt;
+}
+
+std::optional<Violation> Invariants::log_starts_after(NodeId node, Index index, Term term) {
+    if (index > committed_.size() ||
+        (index > 0 && committed_[static_cast<size_t>(index - 1)].term != term)) {
+        return Violation{ViolationKind::CommittedChanged,
+                         "node " + text(node) + " has a snapshot of entries up to " + text(index) +
+                             " that were never committed"};
+    }
+    NodeView& view = nodes_[node];
+    view.prefix.clear();
+    view.terms.clear();
+    for (size_t i = 0; i < index; ++i) {
+        view.prefix.push_back(committed_[i].prefix);
+        view.terms.push_back(committed_[i].term);
+    }
+    return std::nullopt;
+}
+
+std::optional<Violation> Invariants::snapshot(NodeId node, const Snapshot& snapshot) {
+    TraceHash hash;
+    hash.add(snapshot.data);
+    const auto [it, added] = state_at_.try_emplace(snapshot.index, hash.value());
+    if (added || it->second == hash.value()) return std::nullopt;
+    return Violation{
+        ViolationKind::StateDiverged,
+        "node " + text(node) + " has a different state after entry " + text(snapshot.index)};
 }
 
 std::optional<Violation> Invariants::observe(const Raft& raft) {
@@ -71,7 +103,7 @@ std::optional<Violation> Invariants::observe(const Raft& raft) {
     while (node.commit < raft.commit()) {
         const auto at = static_cast<size_t>(node.commit++);
         const uint64_t prefix = node.prefix.at(at);
-        if (at == committed_.size()) committed_.push_back({prefix, term});
+        if (at == committed_.size()) committed_.push_back({prefix, node.terms.at(at), term});
         if (committed_[at].prefix != prefix) {
             return Violation{ViolationKind::CommittedChanged,
                              who + " committed a different entry " + text(node.commit)};

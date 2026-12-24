@@ -6,7 +6,7 @@
 // Everything that determines a run: code version, config, seed and fault script.
 namespace faultline {
 
-inline constexpr const char* kVersion = "m3";
+inline constexpr const char* kVersion = "m4";
 
 struct SimConfig {
     uint32_t nodes = 3;
@@ -21,7 +21,8 @@ struct SimConfig {
     uint64_t heartbeat = 50'000;
     uint64_t election_min = 150'000;
     uint64_t election_max = 300'000;
-    uint32_t max_batch = 64;  // Most log entries in one message.
+    uint32_t max_batch = 64;      // Most log entries in one message.
+    uint32_t snapshot_every = 0;  // Entries between snapshots. 0: never.
     uint32_t clients = 0;
     uint32_t keys = 3;
     uint64_t think_max = 50'000;         // Longest pause between a client's operations.
@@ -39,6 +40,8 @@ enum class FaultKind : uint8_t {
     Resume,
     Cut,  // Messages from `node` to `peer` are lost. The other direction still works.
     Join,
+    Corrupt,  // Damages a few bytes on the disk.
+    Wipe,     // Loses everything on the disk. A running process does not notice.
 };
 
 struct Fault {

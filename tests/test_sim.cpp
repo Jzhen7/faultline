@@ -90,9 +90,31 @@ void crashing_the_leader_elects_another() {
     CHECK(!r.violation && r.stats.crashes == 3 && r.stats.elections >= 2);
 }
 
+void damaged_nodes_are_quarantined() {
+    for (const FaultKind damage : {FaultKind::Corrupt, FaultKind::Wipe}) {
+        uint64_t quarantined = 0;
+        for (uint64_t seed = 0; seed < 20; ++seed) {
+            RunSpec spec;
+            spec.seed = seed;
+            spec.config.duration = 4'000'000;
+            spec.config.clients = 3;
+            spec.config.snapshot_every = 20;
+            spec.script = {{2'000'000, damage, 1},
+                           {2'000'001, FaultKind::Crash, 1},
+                           {2'100'000, FaultKind::Restart, 1}};
+            const RunResult r = run(spec);
+            CHECK(!r.violation && !r.inconclusive && r.stats.snapshots > 0);
+            quarantined += r.stats.quarantined;
+        }
+        // Damage to one superblock copy, or to leftovers, is repaired instead.
+        CHECK(damage == FaultKind::Wipe ? quarantined == 20 : quarantined > 5);
+    }
+}
+
 }  // namespace
 
 int main() {
+    damaged_nodes_are_quarantined();
     same_seed_same_hash();
     a_copied_simulation_continues_identically();
     injected_faults_replay_identically();
